@@ -186,20 +186,26 @@ def best_lag(load_intervals, series_at, t0, t1, period):
     return round(best[0], 3) if best else None
 
 
+def square_intervals(out, g):
+    """[(on, off)] busy halves of the square-wave load on gpu g."""
+    path = out / f"square_gpu{g}.jsonl"
+    if not path.exists():
+        return []
+    events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    intervals, on_at = [], None
+    for e in events:
+        if e["state"] == "on":
+            on_at = e["t"]
+        elif on_at is not None:
+            intervals.append((on_at, e["t"]))
+            on_at = None
+    return intervals
+
+
 def square(out, rows, period):
     result = {}
     for g in sorted({r["gpu"] for r in rows}):
-        path = out / f"square_gpu{g}.jsonl"
-        if not path.exists():
-            continue
-        events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-        intervals, on_at = [], None
-        for e in events:
-            if e["state"] == "on":
-                on_at = e["t"]
-            elif on_at is not None:
-                intervals.append((on_at, e["t"]))
-                on_at = None
+        intervals = square_intervals(out, g)
         if len(intervals) < 3:
             continue
         mine = [r for r in rows if r["gpu"] == g]
@@ -217,18 +223,194 @@ def square(out, rows, period):
             return None
 
         instant = change_points(rows, g, "power_instant_mw")
-        instant_times = [ti for ti, _ in instant]
-
-        def instant_power(t, instant=instant, times=instant_times):
-            i = bisect.bisect_right(times, t)
-            return instant[i - 1][1] if i else None
 
         result[g] = {
             "busy_half_s": _spread([b - a for a, b in intervals], digits=3),
             "energy_counter_lag_s": best_lag(intervals, energy_power, t0, t1, period),
-            "power_instant_lag_s": (best_lag(intervals, instant_power, t0, t1, period)
+            "power_instant_lag_s": (best_lag(intervals, held_series(instant), t0, t1, period)
                                     if instant else None),
         }
+    return result
+
+
+def held_series(points):
+    """series_at(t) for values held from each (t, value) point to the next."""
+    times = [t for t, _ in points]
+
+    def series_at(t):
+        i = bisect.bisect_right(times, t)
+        return points[i - 1][1] if i else None
+    return series_at
+
+
+def run_lengths(values):
+    """Lengths of the runs of identical consecutive values."""
+    runs, n = [], 0
+    for a, b in zip(values, values[1:]):
+        n += 1
+        if b != a:
+            runs.append(n)
+            n = 0
+    if values:
+        runs.append(n + 1)
+    return runs
+
+
+def edges(points, intervals, period, t0, t1):
+    """How sharply and how late a power trace follows the square wave.
+
+    The low and high levels are the trace's 10th and 90th percentiles. For
+    each switch of the load, searching from 0.1 s before it to half a period
+    after: the transition time is from the first sample 10% of the way to the
+    new level to the first sample 90% of the way, and the delay is from the
+    switch to the first sample half way."""
+    values = sorted(v for _, v in points)
+    if len(values) < 10:
+        return None
+    lo, hi = _pct(values, 0.1), _pct(values, 0.9)
+    span = hi - lo
+    if span <= 0:
+        return None
+    times = [t for t, _ in points]
+    half = period / 2
+
+    def first(after, until, test):
+        for t, v in points[bisect.bisect_left(times, after):]:
+            if t > until:
+                return None
+            if test(v):
+                return t
+        return None
+
+    out = {"rise_ms": [], "fall_ms": [], "on_delay_ms": [], "off_delay_ms": []}
+    for a, b in intervals:
+        if a - 0.1 < t0 or b + half > t1:
+            continue
+        for edge, rising, width, delay in ((a, True, "rise_ms", "on_delay_ms"),
+                                           (b, False, "fall_ms", "off_delay_ms")):
+            lo_edge, hi_edge = edge - 0.1, edge + half
+            if rising:
+                t10 = first(lo_edge, hi_edge, lambda v: v >= lo + 0.1 * span)
+                t50 = first(lo_edge, hi_edge, lambda v: v >= lo + 0.5 * span)
+                t90 = first(lo_edge, hi_edge, lambda v: v >= lo + 0.9 * span)
+            else:
+                t10 = first(lo_edge, hi_edge, lambda v: v <= lo + 0.9 * span)
+                t50 = first(lo_edge, hi_edge, lambda v: v <= lo + 0.5 * span)
+                t90 = first(lo_edge, hi_edge, lambda v: v <= lo + 0.1 * span)
+            if t10 is not None and t90 is not None:
+                out[width].append(t90 - t10)
+            if t50 is not None:
+                out[delay].append(t50 - edge)
+    result = {k: _spread(v, 1000) for k, v in out.items()}
+    result["levels_w"] = [round(lo / 1000.0, 1), round(hi / 1000.0, 1)]
+    return result
+
+
+def samples_trace(out, label, probe, period=None):
+    """A drained nvmlDeviceGetSamples trace: coverage, spacing, whether the
+    values are distinct samples or a slower value repeated, mean power
+    against the energy counter and, under the square wave, lag and edges."""
+    path = out / f"{label}.jsonl"
+    window = ((probe or {}).get("samples_windows") or {}).get(label)
+    if not path.exists() or not window:
+        return None
+    fetches = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    t0, t1 = window["start"], window["end"]
+    result = {"window_s": round(t1 - t0, 2), "errors": window.get("errors") or None, "gpus": {}}
+    for g in sorted({f["gpu"] for f in fetches}):
+        entry = {}
+        for kind in sorted({f["kind"] for f in fetches if f["gpu"] == g}):
+            mine = [f for f in fetches if f["gpu"] == g and f["kind"] == kind]
+            seen = {}
+            for f in mine:
+                for ts, v in f["samples"]:
+                    seen[ts] = v
+            points = sorted((ts / 1e6, v) for ts, v in seen.items())
+            inside = [(t, v) for t, v in points if t0 <= t <= t1]
+            e = {"fetch_call_ms": _spread([f["call_s"] for f in mine], 1000),
+                 "count": len(inside)}
+            if len(inside) > 1:
+                e["spacing_ms"] = _spread([b[0] - a[0] for a, b in zip(inside, inside[1:])], 1000)
+                e["run_length_samples"] = _spread(run_lengths([v for _, v in inside]))
+                changes = [t for (t, v), (_, pv) in zip(inside[1:], inside) if v != pv]
+                e["value_change_interval_ms"] = _spread([b - a for a, b in zip(changes, changes[1:])], 1000)
+            if kind == "total_power" and inside:
+                e["mean_w"] = round(statistics.mean(v for _, v in inside) / 1000.0, 2)
+                en = (window.get("energy") or {}).get(str(g)) or (window.get("energy") or {}).get(g)
+                if en and en["t1"] > en["t0"]:
+                    e["energy_mean_w"] = round((en["e1_mj"] - en["e0_mj"]) / (en["t1"] - en["t0"]) / 1000.0, 2)
+                if period:
+                    intervals = square_intervals(out, g)
+                    if len(intervals) >= 3:
+                        lag_t0 = max(intervals[0][0], t0) + 0.5
+                        lag_t1 = min(intervals[-1][1], t1) - 1.0
+                        if lag_t1 - lag_t0 >= 3:
+                            e["lag_s"] = best_lag(intervals, held_series(inside), lag_t0, lag_t1, period)
+                        e["edges"] = edges(inside, intervals, period, t0, t1)
+            entry[kind] = e
+        result["gpus"][g] = entry
+    return result
+
+
+def parallel_energy(out):
+    """Energy reads alone, from threads, from processes and in a sweep, with
+    the speed-up of each parallel mode over the sweep."""
+    path = out / "parallel_energy.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text())
+    sweep = (data.get("sequential_sweep") or {}).get("median_us")
+    for mode in ("threads", "processes"):
+        per = data.get(mode)
+        if not isinstance(per, dict) or "error" in per:
+            continue
+        slowest = [v["wall"]["median_us"] for v in per.values()
+                   if isinstance(v, dict) and (v.get("wall") or {}).get("n")]
+        if sweep and slowest and len(slowest) == len(per):
+            data[f"{mode}_speedup_over_sweep"] = round(sweep / max(slowest), 2)
+    return data
+
+
+def interference(out, probe):
+    """Workload throughput in each window, relative to the mean of the two
+    windows with no sampler, plus what each window's sampler achieved."""
+    runs = (probe or {}).get("interference") or {}
+    devices = [d["index"] for d in (probe or {}).get("devices", [])]
+    result = {}
+    for kind, windows in runs.items():
+        result[kind] = {"gpus": {}, "samplers": {}}
+        for w in windows:
+            meta_path = out / f"interference_{kind}_{w['name']}.meta.json"
+            if meta_path.exists():
+                stats = json.loads(meta_path.read_text()).get("stats") or {}
+                result[kind]["samplers"][w["name"]] = {
+                    k: stats.get(k) for k in ("ticks", "missed_ticks", "rows", "tick_s_mean", "tick_s_max")}
+        for g in devices:
+            path = out / f"interference_{kind}_gpu{g}.jsonl"
+            if not path.exists():
+                continue
+            reports = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+            times = [r["t"] for r in reports]
+            per = {}
+            for w in windows:
+                i0 = bisect.bisect_right(times, w["start"])
+                i1 = bisect.bisect_right(times, w["end"])
+                if i1 - i0 < 2:
+                    continue
+                inside = reports[i0:i1]
+                begin = reports[i0 - 1]["t"] if i0 > 0 else w["start"]
+                per[w["name"]] = {
+                    "rate_per_s": round(sum(r["iters"] for r in inside) / (inside[-1]["t"] - begin), 2),
+                    "p50_ms": round(statistics.median(r["p50_ms"] for r in inside), 4),
+                    "p99_ms": round(statistics.median(r["p99_ms"] for r in inside), 4),
+                    "max_ms": round(max(r["max_ms"] for r in inside), 3),
+                }
+            base = [per[n]["rate_per_s"] for n in ("baseline", "baseline_end") if n in per]
+            if base:
+                b = statistics.mean(base)
+                for v in per.values():
+                    v["relative"] = round(v["rate_per_s"] / b, 4)
+            result[kind]["gpus"][g] = per
     return result
 
 
@@ -255,6 +437,10 @@ def analyse(out):
     report["get_samples_load"] = get_samples(out)
     period = ((report["probe"] or {}).get("settings") or {}).get("square_period_s", 1.0)
     report["square"] = square(out, square_rows, period) if square_rows else None
+    report["samples_load"] = samples_trace(out, "samples_load", report["probe"])
+    report["square_samples"] = samples_trace(out, "square_samples", report["probe"], period)
+    report["parallel_energy"] = parallel_energy(out)
+    report["interference"] = interference(out, report["probe"])
     (out / "report.json").write_text(json.dumps(report, indent=1, default=str))
     text = render(report)
     (out / "report.txt").write_text(text + "\n")
@@ -297,6 +483,15 @@ def render(report):
             lines.append(f"\n-- NVML call cost ({label}), median/p90 us on gpu0:")
             lines.append(f"  bare energy call: {cost['bare_energy_call']['median_us']:.1f} / "
                          f"{cost['bare_energy_call']['p90_us']:.1f}")
+            for key in ("bare_energy_call_cpu", "field_energy", "field_power_instant",
+                        "field_energy_and_power_instant", "get_samples_total_power",
+                        "get_samples_gpu_utilization"):
+                c = cost.get(key)
+                if c is None:
+                    continue
+                label_ = "bare energy call, CPU time" if key == "bare_energy_call_cpu" else key.replace("_", " ")
+                lines.append(f"  {label_}: " + (c["error"] if "error" in c else
+                                                f"{c['median_us']:.1f} / {c['p90_us']:.1f}"))
             for name, s in cost["per_metric_device0"].items():
                 lines.append(f"  {name}: {s['median_us']:.1f} / {s['p90_us']:.1f}")
             lines.append(f"  every metric, every GPU: {cost['all_metrics_all_devices']['median_us']:.1f}")
@@ -322,6 +517,58 @@ def render(report):
         for g, s in report["square"].items():
             lines.append(f"  gpu{g}: energy counter {s['energy_counter_lag_s']} s, "
                          f"instant power {s['power_instant_lag_s']} s")
+    for label in ("samples_load", "square_samples"):
+        trace = report.get(label)
+        if not trace:
+            continue
+        lines.append(f"\n-- {label}: nvmlDeviceGetSamples drained over {trace['window_s']} s"
+                     + (f"; ERRORS {trace['errors']}" if trace.get("errors") else ""))
+        for g, kinds in trace["gpus"].items():
+            for kind, e in kinds.items():
+                lines.append(f"  gpu{g} {kind}: {e['count']} samples, spacing {med(e.get('spacing_ms'), ' ms')}; "
+                             f"fetch {med(e.get('fetch_call_ms'), ' ms')}")
+                lines.append(f"    identical-value runs {med(e.get('run_length_samples'), ' samples')}; "
+                             f"value changes every {med(e.get('value_change_interval_ms'), ' ms')}")
+                if "mean_w" in e:
+                    lines.append(f"    mean power: samples {e['mean_w']} W, energy counter {e.get('energy_mean_w')} W")
+                if "lag_s" in e or e.get("edges"):
+                    ed = e.get("edges") or {}
+                    lines.append(f"    lag {e.get('lag_s')} s; levels {ed.get('levels_w')} W")
+                    lines.append(f"    rise {med(ed.get('rise_ms'), ' ms')}; fall {med(ed.get('fall_ms'), ' ms')}")
+                    lines.append(f"    half-way after on {med(ed.get('on_delay_ms'), ' ms')}; "
+                                 f"after off {med(ed.get('off_delay_ms'), ' ms')}")
+    pe = report.get("parallel_energy")
+    if pe:
+        lines.append(f"\n-- parallel energy reads ({pe.get('seconds')} s each; "
+                     "wall median/p90 us, CPU median us, calls/s):")
+
+        def one(v):
+            if not isinstance(v, dict) or "error" in v or not (v.get("wall") or {}).get("n"):
+                return str(v.get("error") if isinstance(v, dict) else v)
+            return (f"{v['wall']['median_us']:.0f} / {v['wall']['p90_us']:.0f}, "
+                    f"CPU {v['cpu']['median_us']:.0f}, {v['calls_per_s']}/s")
+        for mode in ("solo", "threads", "processes"):
+            per = pe.get(mode)
+            if isinstance(per, dict) and "error" not in per:
+                for g, v in per.items():
+                    lines.append(f"  {mode} gpu{g}: {one(v)}")
+            elif per is not None:
+                lines.append(f"  {mode}: {per.get('error') if isinstance(per, dict) else per}")
+        sw = pe.get("sequential_sweep") or {}
+        if sw.get("n"):
+            lines.append(f"  sequential sweep of every GPU: {sw['median_us']:.0f} / {sw['p90_us']:.0f} us")
+        lines.append(f"  speed-up over the sweep: threads {pe.get('threads_speedup_over_sweep')}, "
+                     f"processes {pe.get('processes_speedup_over_sweep')}")
+    if report.get("interference"):
+        lines.append("\n-- interference: load throughput with a sampler alongside, relative to no sampler:")
+        for kind, r in report["interference"].items():
+            for name, st in r["samplers"].items():
+                lines.append(f"  {kind} sampler {name}: ticks {st.get('ticks')} (missed {st.get('missed_ticks')}), "
+                             f"tick mean {st.get('tick_s_mean')} s, max {st.get('tick_s_max')} s")
+            for g, per in r["gpus"].items():
+                for name, v in per.items():
+                    lines.append(f"  {kind} gpu{g} {name}: {v.get('relative')} x, {v['rate_per_s']}/s; "
+                                 f"unit p50 {v['p50_ms']} ms, p99 {v['p99_ms']} ms, max {v['max_ms']} ms")
     return "\n".join(lines)
 
 

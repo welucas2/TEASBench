@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a Kubernetes Job that runs the NVML probe on one GPU node.
 
-    python3 make_job.py --gpu H200 --num-gpu 2 [--output FILE]
+    python3 make_job.py --gpu H200 --num-gpu 2 [--phases all|v1|v2|...] [--output FILE]
     bash ../../submit_job.sh FILE          # from pipeline/dev/nvml_probe
 
 The probe, its load generator and the gpu_metrics package travel inside the
@@ -17,6 +17,8 @@ pod's log:
 import argparse
 import base64
 import io
+import shlex
+import sys
 import tarfile
 from pathlib import Path
 
@@ -37,7 +39,7 @@ python3 -c "import pynvml" 2>/dev/null \\
     || uv pip install --system -q nvidia-ml-py
 nvidia-smi | tee "$OUT/nvidia-smi.txt"
 cd /dev/shm/nvml_probe
-python3 probe.py --out "$OUT" --phase-seconds {phase_seconds} \\
+python3 probe.py --out "$OUT" --phases {phases} --phase-seconds {phase_seconds} \\
     --square-period {square_period} 2>&1 | tee "$OUT/probe.log"
 echo "Results in $OUT"
 """
@@ -64,9 +66,9 @@ def bundle() -> str:
 
 
 def make_job(site: dict, gpu: str, num_gpu: int, image: str,
-             phase_seconds: float, square_period: float) -> dict:
-    script = SCRIPT.format(bundle=bundle(), phase_seconds=phase_seconds,
-                           square_period=square_period)
+             phase_seconds: float, square_period: float, phases: str = "all") -> dict:
+    script = SCRIPT.format(bundle=bundle(), phases=shlex.quote(phases),
+                           phase_seconds=phase_seconds, square_period=square_period)
     metadata = {"generateName": f"nvml-probe-{gpu.lower()}x{num_gpu}-"}
     if site.get("queue"):
         metadata["labels"] = {"kueue.x-k8s.io/queue-name": site["queue"]}
@@ -113,16 +115,24 @@ def main():
     parser.add_argument("--site", default="eidf")
     parser.add_argument("--image", default="vllm/vllm-openai:v0.16.0",
                         help="any image with python3, torch and CUDA (default: the MoE vLLM image)")
+    parser.add_argument("--phases", default="all",
+                        help="probe phases: all, v1, v2 or comma-separated names (see probe.py)")
     parser.add_argument("--phase-seconds", type=float, default=30.0)
     parser.add_argument("--square-period", type=float, default=1.0)
     parser.add_argument("--output", help="YAML file to write (default: nvml-probe-<gpu>x<n>.yaml here)")
     args = parser.parse_args()
 
+    sys.path.insert(0, str(HERE))
+    from probe import parse_phases
+    try:
+        parse_phases(args.phases)
+    except ValueError as e:
+        parser.error(str(e))
     site = yaml.safe_load((PIPELINE / "configs" / "sites" / f"{args.site}.yaml").read_text())
     if args.gpu not in site["gpu_products"]:
         parser.error(f"--gpu must be one of {sorted(site['gpu_products'])}")
     job = make_job(site, args.gpu, args.num_gpu, args.image,
-                   args.phase_seconds, args.square_period)
+                   args.phase_seconds, args.square_period, args.phases)
     output = Path(args.output or HERE / f"nvml-probe-{args.gpu.lower()}x{args.num_gpu}.yaml")
     output.write_text(yaml.safe_dump(job, sort_keys=False, width=1 << 20))
     print(f"Wrote {output}")
