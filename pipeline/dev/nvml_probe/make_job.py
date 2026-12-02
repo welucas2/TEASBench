@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Write a Kubernetes Job that runs the NVML probe on one GPU node.
 
-    python3 make_job.py --gpu H200 --num-gpu 2 [--phases all|v1|v2|...] [--output FILE]
+    python3 make_job.py --gpu H200 --num-gpu 2 [--phases all|v1|v2|...]
+                        [--cpu N] [--memory SIZE] [--output FILE]
     bash ../../submit_job.sh FILE          # from pipeline/dev/nvml_probe
 
 The probe, its load generator and the gpu_metrics package travel inside the
@@ -13,6 +14,8 @@ pod's log:
 
     kubectl -n <namespace> logs job/<job name>
 """
+
+from __future__ import annotations
 
 import argparse
 import base64
@@ -65,14 +68,27 @@ def bundle() -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def default_cpu(num_gpu: int) -> int:
+    """One core per load process plus room for the probe and the sampler."""
+    return 2 + 2 * num_gpu
+
+
+def default_memory(num_gpu: int) -> str:
+    """A torch process with CUDA loaded holds a few GB of host memory."""
+    return f"{8 + 8 * num_gpu}Gi"
+
+
 def make_job(site: dict, gpu: str, num_gpu: int, image: str,
-             phase_seconds: float, square_period: float, phases: str = "all") -> dict:
+             phase_seconds: float, square_period: float, phases: str = "all",
+             cpu: int | None = None, memory: str | None = None) -> dict:
     script = SCRIPT.format(bundle=bundle(), phases=shlex.quote(phases),
                            phase_seconds=phase_seconds, square_period=square_period)
     metadata = {"generateName": f"nvml-probe-{gpu.lower()}x{num_gpu}-"}
     if site.get("queue"):
         metadata["labels"] = {"kueue.x-k8s.io/queue-name": site["queue"]}
-    resources = {"cpu": 8, "memory": "32Gi"}
+    # Requests equal limits, so the probe is CPU-throttled if it needs more
+    # than it asked for; probe.py records any throttling in its report.
+    resources = {"cpu": cpu or default_cpu(num_gpu), "memory": memory or default_memory(num_gpu)}
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -115,6 +131,10 @@ def main():
     parser.add_argument("--site", default="eidf")
     parser.add_argument("--image", default="vllm/vllm-openai:v0.16.0",
                         help="any image with python3, torch and CUDA (default: the MoE vLLM image)")
+    parser.add_argument("--cpu", type=int,
+                        help="CPU cores to request (default: 2 + 2 per GPU)")
+    parser.add_argument("--memory",
+                        help="memory to request, e.g. 16Gi (default: 8Gi + 8Gi per GPU)")
     parser.add_argument("--phases", default="all",
                         help="probe phases: all, v1, v2 or comma-separated names (see probe.py)")
     parser.add_argument("--phase-seconds", type=float, default=30.0)
@@ -132,7 +152,8 @@ def main():
     if args.gpu not in site["gpu_products"]:
         parser.error(f"--gpu must be one of {sorted(site['gpu_products'])}")
     job = make_job(site, args.gpu, args.num_gpu, args.image,
-                   args.phase_seconds, args.square_period, args.phases)
+                   args.phase_seconds, args.square_period, args.phases,
+                   args.cpu, args.memory)
     output = Path(args.output or HERE / f"nvml-probe-{args.gpu.lower()}x{args.num_gpu}.yaml")
     output.write_text(yaml.safe_dump(job, sort_keys=False, width=1 << 20))
     print(f"Wrote {output}")

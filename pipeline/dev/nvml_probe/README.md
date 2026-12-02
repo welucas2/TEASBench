@@ -57,6 +57,13 @@ kubectl -n eidf230ns logs -f job/<job name>     # the report is printed at the e
 ```
 
 - `make_job.py --phases v2` runs only the new phases.
+- The job requests 2 CPUs plus 2 per GPU and 8 GiB plus 8 GiB per GPU (4 CPUs
+  and 16 GiB for one GPU), with limits equal to requests. `--cpu` and
+  `--memory` override them. Keep the request small: Kueue admits the job only
+  when a single node has all of it free alongside the GPUs, and on EIDF's two
+  H200 nodes the CPU and memory, not the GPUs, have been what was missing.
+- One GPU is enough for everything except the cross-GPU half of
+  `parallel_energy`.
 - `make_job.py` needs PyYAML (`uv sync` provides it). It reads the queue, PVC
   and GPU node label from `configs/sites/eidf.yaml`.
 - `gpu_metrics` and the three probe scripts travel inside the YAML as a
@@ -115,3 +122,7 @@ From the `v2` phases:
   in `small` or `graph` would mean NVML polling stalls kernel launches or
   synchronisation, and the sampler's cadence must be chosen with that cost in
   mind. The sampler lines show the cadence each window actually achieved.
+- **CPU throttling**: the report gives the pod's CPU limit, and how long the
+  container was throttled in each phase and each interference window, from
+  its cgroup's `cpu.stat`. A window with throttling cannot separate an NVML
+  stall from the pod running out of CPU; rerun it with a larger `--cpu`.

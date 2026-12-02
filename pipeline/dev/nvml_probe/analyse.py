@@ -378,7 +378,8 @@ def interference(out, probe):
     devices = [d["index"] for d in (probe or {}).get("devices", [])]
     result = {}
     for kind, windows in runs.items():
-        result[kind] = {"gpus": {}, "samplers": {}}
+        result[kind] = {"gpus": {}, "samplers": {},
+                        "cpu_throttle": {w["name"]: w.get("cpu_throttle") for w in windows}}
         for w in windows:
             meta_path = out / f"interference_{kind}_{w['name']}.meta.json"
             if meta_path.exists():
@@ -447,6 +448,13 @@ def analyse(out):
     return report
 
 
+def throttle_text(t):
+    if not t:
+        return "unknown"
+    return (f"{t['throttled_usec'] / 1000:.1f} ms throttled in "
+            f"{t['nr_throttled']} of {t['nr_periods']} periods")
+
+
 def render(report):
     lines = ["==== NVML probe report ===="]
     probe = report.get("probe") or {}
@@ -456,6 +464,22 @@ def render(report):
                      f"limit={d.get('power_limit_mw')} mW")
     if probe.get("errors"):
         lines.append(f"PHASE ERRORS: {sorted(probe['errors'])} (see probe_meta.json)")
+    settings = probe.get("settings") or {}
+    if "cpu_limit_cores" in settings:
+        limit = settings["cpu_limit_cores"]
+        lines.append(f"CPU limit: {f'{limit:g} cores' if limit else 'none, or not readable'} "
+                     f"({settings.get('cpu_count')} CPUs visible)")
+    throttled = {name: ph["cpu_throttle"] for name, ph in (probe.get("phases") or {}).items()
+                 if ph.get("cpu_throttle")}
+    if throttled:
+        hit = {n: t for n, t in throttled.items() if t["nr_throttled"] > 0}
+        if hit:
+            lines.append("CPU THROTTLING during: " + ", ".join(
+                f"{n} ({throttle_text(t)})" for n, t in hit.items()))
+        else:
+            lines.append("No CPU throttling recorded in any phase.")
+    elif probe.get("phases"):
+        lines.append("CPU throttling counters were not readable; throttling is unknown.")
 
     def med(spread, unit=""):
         return "n/a" if not spread else f"{spread['median']}{unit} (p10 {spread['p10']}, p90 {spread['p90']}, n={spread['n']})"
@@ -565,6 +589,8 @@ def render(report):
             for name, st in r["samplers"].items():
                 lines.append(f"  {kind} sampler {name}: ticks {st.get('ticks')} (missed {st.get('missed_ticks')}), "
                              f"tick mean {st.get('tick_s_mean')} s, max {st.get('tick_s_max')} s")
+            for name, t in (r.get("cpu_throttle") or {}).items():
+                lines.append(f"  {kind} {name}: CPU throttling {throttle_text(t)}")
             for g, per in r["gpus"].items():
                 for name, v in per.items():
                     lines.append(f"  {kind} gpu{g} {name}: {v.get('relative')} x, {v['rate_per_s']}/s; "

@@ -119,6 +119,51 @@ def parse_phases(text):
     return wanted
 
 
+CGROUP = Path("/sys/fs/cgroup")
+THROTTLE_KEYS = ("nr_periods", "nr_throttled", "throttled_usec")
+
+
+def cpu_limit(root=CGROUP):
+    """This container's CPU limit in cores, or None if unlimited or unknown."""
+    try:  # cgroup v2: "<quota> <period>", or "max <period>"
+        quota, period = (root / "cpu.max").read_text().split()[:2]
+        return None if quota == "max" else int(quota) / int(period)
+    except (OSError, ValueError):
+        pass
+    for d in ("cpu", "cpu,cpuacct"):  # cgroup v1
+        try:
+            quota = int((root / d / "cpu.cfs_quota_us").read_text())
+            period = int((root / d / "cpu.cfs_period_us").read_text())
+            return None if quota < 0 else quota / period
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def cpu_stat(root=CGROUP):
+    """This container's CPU throttling counters: scheduler periods, periods
+    in which it was throttled, and microseconds spent throttled. None if the
+    cgroup files cannot be read."""
+    for path, time_key, to_usec in ((root / "cpu.stat", "throttled_usec", 1.0),
+                                    (root / "cpu" / "cpu.stat", "throttled_time", 1e-3),
+                                    (root / "cpu,cpuacct" / "cpu.stat", "throttled_time", 1e-3)):
+        try:
+            fields = dict(line.split()[:2] for line in path.read_text().splitlines() if line.strip())
+            return {"nr_periods": int(fields.get("nr_periods", 0)),
+                    "nr_throttled": int(fields.get("nr_throttled", 0)),
+                    "throttled_usec": int(fields[time_key]) * to_usec}
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
+
+
+def throttle_delta(before, after):
+    """Throttling between two cpu_stat() readings, or None if either is missing."""
+    if not before or not after:
+        return None
+    return {k: after[k] - before[k] for k in THROTTLE_KEYS}
+
+
 def nvml_error_code(exc):
     return getattr(exc, "value", None)
 
@@ -177,7 +222,8 @@ class Probe:
             "devices": self.devices,
             "settings": {"phase_s": phase_s, "square_period_s": square_period,
                          "warmup_s": warmup_s, "parallel_s": parallel_s,
-                         "interference_s": interference_s, "phases": self.wanted},
+                         "interference_s": interference_s, "phases": self.wanted,
+                         "cpu_limit_cores": cpu_limit(), "cpu_count": os.cpu_count()},
             "phases": {},
             "errors": {},
             "samples_windows": {},
@@ -196,12 +242,14 @@ class Probe:
             return
         log(f"phase {name}")
         started = time.time()
+        stat = cpu_stat()
         try:
             fn(*args)
         except Exception:
             self.meta["errors"][name] = traceback.format_exc()
             log(f"phase {name} FAILED:\n{self.meta['errors'][name]}")
-        self.meta["phases"][name] = {"start": started, "end": time.time()}
+        self.meta["phases"][name] = {"start": started, "end": time.time(),
+                                     "cpu_throttle": throttle_delta(stat, cpu_stat())}
         self._save_meta()
 
     # -- phases ---------------------------------------------------------------
@@ -438,11 +486,13 @@ class Probe:
                                             self.interference_s + SAMPLER_SETTLE_S + 30)
                     sampler = subprocess.Popen(cmd, env=self._env())
                     time.sleep(SAMPLER_SETTLE_S)
+                stat = cpu_stat()
                 start = time.time()
                 time.sleep(self.interference_s)
                 end = time.time()
                 window = {"name": name, "metrics": metrics or "all", "interval": interval,
-                          "start": start, "end": end}
+                          "start": start, "end": end,
+                          "cpu_throttle": throttle_delta(stat, cpu_stat())}
                 if sampler is not None:
                     sampler.terminate()
                     try:
