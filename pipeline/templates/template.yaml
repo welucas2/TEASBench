@@ -47,6 +47,8 @@ spec:
             exec &> $RUN_DIR/stdout_stderr.log
 
             echo "Running on node $k8s_node_name"
+
+            @gpu_metrics_setup@
             
             env_start_time=$(date +%s)
             
@@ -67,6 +69,8 @@ spec:
 
             @download_arena_hard_baseline_answers@
 
+            gm_idle
+            gm_mark load
             server_init_start_time=$(date +%s)
 
             # Start server
@@ -105,6 +109,7 @@ spec:
 
 
                 # Start client
+                gm_mark benchmark
                 client_start_time=$(date +%s)
                 @client_run_command@ &> $RUN_DIR/client.log
                 CLIENT_SUCCESS=$?  # not 100% robust, could be failed redirection
@@ -120,11 +125,13 @@ spec:
                     echo "Client crashed"
                 fi
                 echo "Shutting down server..."  # regardless of client success
+                gm_mark shutdown
                 kill $SERVER_PID
                 wait $SERVER_PID
             else
                 echo "Not starting client because server is not available"
             fi            
+            gm_finish
 
 
             ##################
@@ -209,6 +216,7 @@ spec:
                                 $PVC_RUN_OUTPUT_DIR/metadata*.json \
                                 $PVC_RUN_OUTPUT_DIR/*.yaml \
                                 $PVC_RUN_OUTPUT_DIR/timings.json \
+                                $PVC_RUN_OUTPUT_DIR/gpu_summary*.json \
                                 $PVC_RUN_OUTPUT_DIR/expert_distribution_record*.jsonl )
                 shopt -u nullglob
                 if [ ${#publish_files[@]} -gt 0 ]; then

@@ -39,6 +39,9 @@ class MockBackend(Backend):
     def metrics(self) -> List[Metric]:
         return [CATALOGUE[name] for name in self.METRICS]
 
+    def metric_sources(self):
+        return {name: "synthetic" for name in self.METRICS}
+
     def power_mw(self, device: int) -> int:
         return 300_000 + 10_000 * device
 

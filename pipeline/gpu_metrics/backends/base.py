@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..metrics import Metric
 
@@ -45,6 +45,24 @@ class Backend:
         """Every metric this backend knows how to read, whether or not a
         particular device supports it (the sampler probes that)."""
         raise NotImplementedError
+
+    def metric_sources(self) -> Dict[str, str]:
+        """For each metric, where the backend gets it and what it covers:
+        the library call, any averaging window, and for energy_mj the
+        counter's scope. Recorded in the run's metadata so that results from
+        different hardware are compared knowing what each number means."""
+        return {}
+
+    def processes(self, device: int) -> Optional[List[dict]]:
+        """The processes using the device now, each {"pid", "used_memory_bytes",
+        "name"} as far as known; None if the backend cannot tell."""
+        return None
+
+    def health(self, device: int) -> Dict[str, object]:
+        """Error and wear counters worth comparing before and after a run (ECC
+        errors, remapped memory rows, link retries...), as far as the device
+        reports them. Read only at the start and end of sampling."""
+        return {}
 
     def read(self, device: int, names: Sequence[str]) -> ReadResult:
         """Read the named metrics from one device, as close together in time

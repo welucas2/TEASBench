@@ -1,14 +1,19 @@
 # NVML probe
 
 A one-off measurement of how a node's GPUs report energy and power through
-NVML. Its results decide how `pipeline/gpu_metrics` should sample: how fast to
-poll, which readings to trust, and whether per-pass energy can be measured or
-only estimated.
+NVML (or another `gpu_metrics` backend). Its results decide how
+`pipeline/gpu_metrics` should sample on that hardware: how fast to poll,
+which readings to trust, what a read costs, and how precisely the energy over
+a span of time can be known.
 
 ## What it measures
 
 The probe runs for about 9 minutes with the default 30 s phases, and needs the
-GPUs to itself. `--phases` picks what runs: `all` (the default), `v1` (the
+GPUs to itself. Its core checks read the GPUs through the `gpu_metrics`
+`Backend` interface, so the same procedure characterises any backend:
+`--backend amdsmi` once that backend exists. The phases that call NVML
+directly (`fields_load`, `get_samples_load`, `samples_load`,
+`square_samples`) are skipped, and listed as skipped, on other backends. `--phases` picks what runs: `all` (the default), `v1` (the
 first run's phases, about 3 minutes), `v2` (the phases added after it, about 7
 minutes), or a comma-separated list of names.
 
@@ -56,7 +61,8 @@ bash ../../submit_job.sh nvml-probe-h200x2.yaml
 kubectl -n eidf230ns logs -f job/<job name>     # the report is printed at the end
 ```
 
-- `make_job.py --phases v2` runs only the new phases.
+- `make_job.py --phases v2` runs only the new phases; `--backend` picks the
+  backend to characterise (default `nvml`).
 - The job requests 2 CPUs plus 2 per GPU and 8 GiB plus 8 GiB per GPU (4 CPUs
   and 16 GiB for one GPU), with limits equal to requests. `--cpu` and
   `--memory` override them. Keep the request small: Kueue admits the job only
@@ -87,7 +93,7 @@ From the `v1` phases:
 - **Energy update interval**, about 100 ms on H100 and H200: the finest time
   resolution any energy figure can have. Polling faster than this only pins
   down when each step happened.
-- **Call cost**: what polling, or reading at every forward pass, would cost.
+- **Call cost**: what each read costs, and so how often polling is cheap.
 - **Under-count check**: fast and slow polling should give the same mean
   power. If fast polling is clearly lower, fast polling is harmful on this
   hardware.
@@ -95,8 +101,14 @@ From the `v1` phases:
   timestamp is the driver's update time. On H200 it is the query time.
 - **GetSamples**: driver-buffered samples at a spacing finer than 100 ms
   might offer a better power trace without fast polling.
-- **Lag**: a lag in the counter, or in instant power, shifts energy toward
-  later passes. Any attribution has to correct for it.
+- **Lag**: how far the counter, or instant power, trails a change in load,
+  which shifts energy toward the end of any span measured. The counter's lag
+  "by fit" fits each counter step's energy to the square wave's busy and idle
+  time for each candidate lag and keeps the best. The lag "by correlation"
+  (the only one in the first run's report) cannot resolve less than about
+  half a counter step. Re-run `python3 analyse.py DIR` on an old results
+  directory to get the fitted value. Over spans of seconds or more, a lag
+  under 100 ms barely matters.
 
 From the `v2` phases:
 

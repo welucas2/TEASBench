@@ -1,0 +1,159 @@
+"""Tests for GPU metrics in the EIDF MoE job (template.py, templates/template.yaml).
+
+Needs PyYAML (run with the project's virtualenv, as for test_generate_pipeline).
+The last test runs the generated job's GPU metrics steps for real, against the
+mock backend, so it needs no GPU.
+"""
+
+import base64
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+PIPELINE_DIR = Path(__file__).resolve().parents[1] / "pipeline"
+sys.path.insert(0, str(PIPELINE_DIR))
+
+import template  # noqa: E402
+
+ON = {"gpu_metrics": {"enabled": True, "interval_s": 1, "idle_seconds": 30, "host": True}}
+
+
+def generated_scripts(tmp):
+    """The embedded job script of every job generated from the MoE smoke tests."""
+    subprocess.run([sys.executable, "generate.py",
+                    "--csv_file=../experiments/moe-smoke-tests-eidf.csv", f"--target_dir={tmp}"],
+                   cwd=PIPELINE_DIR, check=True, capture_output=True, timeout=300)
+    out = {}
+    for path in sorted(Path(tmp).glob("*.yaml")):
+        job = yaml.safe_load(path.read_text())
+        out[path.name] = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    return out
+
+
+class GpuMetricsSetupTest(unittest.TestCase):
+
+    def test_bundle_is_reproducible_and_holds_the_whole_package(self):
+        """Expected: the bundle is the same every time for the same code, and
+        holds every module of the gpu_metrics package (backends included),
+        so the job runs exactly the code that generated it.
+
+        Check: build it twice and list the tarball."""
+        a, b = template.gpu_metrics_bundle(), template.gpu_metrics_bundle()
+        self.assertEqual(a, b)
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(a)), mode="r:gz") as tar:
+            names = set(tar.getnames())
+        expected = {str(p.relative_to(PIPELINE_DIR))
+                    for p in (PIPELINE_DIR / "gpu_metrics").rglob("*.py")
+                    if "__pycache__" not in p.parts}
+        self.assertEqual(names, expected)
+        self.assertIn("gpu_metrics/backends/nvml.py", names)
+
+    def test_off_means_the_stage_functions_do_nothing(self):
+        """Expected: with GPU metrics off (or no section) for the site, the job
+        still defines gm_mark, gm_idle and gm_finish, as no-ops, and starts
+        no sampler.
+
+        Check: the setup for a site without the section."""
+        script = template.gpu_metrics_setup({})
+        for fn in ("gm_mark() { :; }", "gm_idle() { :; }", "gm_finish() { :; }"):
+            self.assertIn(fn, script)
+        self.assertNotIn("python3 -m gpu_metrics", script)
+
+    def test_settings_choose_interval_idle_and_host(self):
+        """Expected: the site's interval is passed to the samplers; with the
+        host off there is no host sampler; with no idle time there is no
+        idle stage and no baseline.
+
+        Check: the setup with host off and idle_seconds 0."""
+        script = template.gpu_metrics_setup(
+            {"gpu_metrics": {"enabled": True, "interval_s": 2, "idle_seconds": 0, "host": False}})
+        self.assertIn("--interval 2.0", script)
+        self.assertNotIn("--backend host", script)
+        self.assertIn("gm_idle() { :; }", script)
+        self.assertNotIn("--baseline", script)
+        full = template.gpu_metrics_setup(ON)
+        self.assertIn("--backend host", full)
+        self.assertIn("gm_idle() { gm_mark idle; sleep 30; }", full)
+        self.assertIn("--baseline idle", full)
+
+
+class GpuMetricsJobTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.scripts = generated_scripts(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_stages_are_marked_in_order_around_the_benchmark(self):
+        """Expected: every MoE job starts the samplers right after its log is
+        set up, then marks setup, idle, load (server starting), benchmark
+        (client running) and shutdown, and finishes, stopping the samplers
+        and summarising, after the server stops and before the results are
+        gathered, whether or not the server came up.
+
+        Check: the order of those steps in every generated script."""
+        self.assertTrue(self.scripts)
+        for name, script in self.scripts.items():
+            order = [script.index(s) for s in (
+                "exec &> $RUN_DIR/stdout_stderr.log", "GM_DIR=", "gm_mark setup", "gm_idle\n",
+                "gm_mark load", "gm_mark benchmark", "gm_mark shutdown", "kill $SERVER_PID",
+                "\ngm_finish\n", "# Saving results #")]
+            self.assertEqual(order, sorted(order), name)
+            finish = script.index("\ngm_finish\n")
+            self.assertGreater(finish, script.index("Not starting client because server"), name)
+
+    def test_summary_is_published_only_if_it_exists(self):
+        """Expected: gpu_summary.json joins the files published to the results
+        repo as a pattern, so a run with no summary still publishes.
+
+        Check: the publish list of every generated script."""
+        for name, script in self.scripts.items():
+            self.assertIn("$PVC_RUN_OUTPUT_DIR/gpu_summary*.json", script, name)
+
+    def test_the_metrics_steps_run_and_never_stop_the_job(self):
+        """Expected: the generated GPU metrics steps unpack the sampler, sample
+        through every stage, and leave a stage marks file and a summary with
+        energy for each stage; a host sampler that cannot run (not Linux here)
+        is a warning, and the job script carries on to its end.
+
+        Check: run the setup and stage steps of a generated job with the mock
+        backend in place of NVML and a 2 s idle stage."""
+        script = next(iter(self.scripts.values()))
+        lines = script.splitlines()
+        start = next(i for i, l in enumerate(lines) if l.startswith("GM_DIR="))
+        end = next(i for i, l in enumerate(lines) if l.startswith("gm_mark setup"))
+        setup = "\n".join(lines[start:end + 1])
+        setup = setup.replace("-m gpu_metrics --out", "-m gpu_metrics --backend mock --out")
+        setup = setup.replace("sleep 30", "sleep 2")
+        setup = setup.replace("GM_DIR=/dev/shm/gpu_metrics", "GM_DIR=$RUN_DIR/gm")
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            body = (f"set -u\nRUN_DIR={run_dir}\nmkdir -p $RUN_DIR\n{setup}\n"
+                    "gm_idle\ngm_mark load; sleep 1\ngm_mark benchmark; sleep 1.5\n"
+                    "gm_mark shutdown; sleep 0.5\ngm_finish\necho reached-the-end\n")
+            result = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("reached-the-end", result.stdout)
+            summary = json.loads((run_dir / "gpu_summary.json").read_text())
+            self.assertEqual([s["name"] for s in summary["stages"]],
+                             ["setup", "idle", "load", "benchmark", "shutdown"])
+            for stage in summary["stages"]:
+                self.assertIn("mock", stage["totals"], stage["name"])
+            self.assertIn("dynamic_energy_j", summary["stages"][3]["totals"]["mock"])
+            if sys.platform != "linux":
+                self.assertTrue(any("host_metrics" in w for w in summary["warnings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

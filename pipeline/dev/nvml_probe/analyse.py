@@ -202,7 +202,63 @@ def square_intervals(out, g):
     return intervals
 
 
-def square(out, rows, period):
+def _on_time(intervals, starts, a, b):
+    """Seconds of [a, b] inside the load's busy halves."""
+    total = 0.0
+    i = max(0, bisect.bisect_right(starts, a) - 1)
+    while i < len(intervals) and intervals[i][0] < b:
+        lo, hi = intervals[i]
+        total += max(0.0, min(b, hi) - max(a, lo))
+        i += 1
+    return total
+
+
+def counter_lag_fit(intervals, points, t0, t1, period, shift=0.0):
+    """Lag (s) of the energy counter behind the load: for each candidate lag,
+    fit each step's energy as on-power x busy time + off-power x idle time
+    over the interval since the previous step (moved back by the lag), and
+    keep the lag with the smallest residual. Steps are placed shift seconds
+    before the row that saw them (half the poll interval), so the result is
+    the counter's own lag, net of polling. Searched over one period; a longer
+    lag would be reported modulo the period.
+
+    Returns (lag, on-power W, off-power W, steps) or None."""
+    pts = [(t - shift, e) for t, e in points if t0 <= t <= t1]
+    steps = [(a, b, (eb - ea) / 1000.0) for (a, ea), (b, eb) in zip(pts, pts[1:]) if b > a]
+    if len(steps) < 10:
+        return None
+    starts = [a for a, _ in intervals]
+    best = None
+    lag = LAG_SEARCH_FROM_S
+    while lag < LAG_SEARCH_FROM_S + period - 1e-9:
+        soo = sof = sff = soy = sfy = yy = 0.0
+        for a, b, y in steps:
+            on = _on_time(intervals, starts, a - lag, b - lag)
+            off = (b - a) - on
+            soo += on * on
+            sof += on * off
+            sff += off * off
+            soy += on * y
+            sfy += off * y
+            yy += y * y
+        det = soo * sff - sof * sof
+        if det > 0:
+            p_on = (soy * sff - sfy * sof) / det
+            p_off = (sfy * soo - soy * sof) / det
+            rss = yy - 2 * (p_on * soy + p_off * sfy) + p_on * p_on * soo \
+                + 2 * p_on * p_off * sof + p_off * p_off * sff
+            # The load is busy half of each period, so a lag half a period
+            # out fits as well with the two powers swapped; the busy halves
+            # are the ones drawing more power.
+            if p_on > p_off and (best is None or rss < best[0]):
+                best = (rss, lag, p_on, p_off)
+        lag += LAG_STEP_S
+    if best is None:
+        return None
+    return round(best[1], 3), round(best[2], 1), round(best[3], 1), len(steps)
+
+
+def square(out, rows, period, poll_s=0.0):
     result = {}
     for g in sorted({r["gpu"] for r in rows}):
         intervals = square_intervals(out, g)
@@ -223,10 +279,18 @@ def square(out, rows, period):
             return None
 
         instant = change_points(rows, g, "power_instant_mw")
+        fit = counter_lag_fit(intervals, change_points(rows, g, "energy_mj"), t0, t1,
+                              period, poll_s / 2)
 
         result[g] = {
             "busy_half_s": _spread([b - a for a, b in intervals], digits=3),
-            "energy_counter_lag_s": best_lag(intervals, energy_power, t0, t1, period),
+            # The fit is the estimate to use; the correlation is kept for
+            # comparison with the first probe's report, but cannot resolve a
+            # lag finer than about half a counter step.
+            "energy_counter_lag_s": fit[0] if fit else None,
+            "energy_counter_fit": ({"on_w": fit[1], "off_w": fit[2], "steps": fit[3],
+                                    "step_shift_s": poll_s / 2} if fit else None),
+            "energy_counter_lag_correlation_s": best_lag(intervals, energy_power, t0, t1, period),
             "power_instant_lag_s": (best_lag(intervals, held_series(instant), t0, t1, period)
                                     if instant else None),
         }
@@ -437,7 +501,9 @@ def analyse(out):
     report["fields_load"] = fields(out)
     report["get_samples_load"] = get_samples(out)
     period = ((report["probe"] or {}).get("settings") or {}).get("square_period_s", 1.0)
-    report["square"] = square(out, square_rows, period) if square_rows else None
+    square_stats = (report.get("square_fast") or {}).get("stats") or {}
+    square_poll = max(0.001, square_stats.get("tick_s_mean") or 0.0)
+    report["square"] = square(out, square_rows, period, square_poll) if square_rows else None
     report["samples_load"] = samples_trace(out, "samples_load", report["probe"])
     report["square_samples"] = samples_trace(out, "square_samples", report["probe"], period)
     report["parallel_energy"] = parallel_energy(out)
@@ -458,12 +524,15 @@ def throttle_text(t):
 def render(report):
     lines = ["==== NVML probe report ===="]
     probe = report.get("probe") or {}
-    lines.append(f"host: {probe.get('host')}  backend: {probe.get('backend_info')}")
+    lines.append(f"host: {probe.get('host')}  backend: {probe.get('backend', 'nvml')} "
+                 f"{probe.get('backend_info')}")
     for d in probe.get("devices", []):
         lines.append(f"  gpu{d['index']}: {d.get('name')} {d.get('uuid')} "
                      f"limit={d.get('power_limit_mw')} mW")
     if probe.get("errors"):
         lines.append(f"PHASE ERRORS: {sorted(probe['errors'])} (see probe_meta.json)")
+    if probe.get("skipped"):
+        lines.append("Skipped: " + "; ".join(f"{n} ({why})" for n, why in probe["skipped"].items()))
     settings = probe.get("settings") or {}
     if "cpu_limit_cores" in settings:
         limit = settings["cpu_limit_cores"]
@@ -504,9 +573,13 @@ def render(report):
     for label in ("idle", "load"):
         cost = report.get(f"call_cost_{label}")
         if cost:
-            lines.append(f"\n-- NVML call cost ({label}), median/p90 us on gpu0:")
-            lines.append(f"  bare energy call: {cost['bare_energy_call']['median_us']:.1f} / "
-                         f"{cost['bare_energy_call']['p90_us']:.1f}")
+            lines.append(f"\n-- call cost ({label}), median/p90 us on gpu0:")
+            for key, text in (("energy_read", "energy read via the backend"),
+                              ("energy_read_cpu", "energy read via the backend, CPU time"),
+                              ("bare_energy_call", "bare energy call")):
+                c = cost.get(key)
+                if c and c.get("n"):
+                    lines.append(f"  {text}: {c['median_us']:.1f} / {c['p90_us']:.1f}")
             for key in ("bare_energy_call_cpu", "field_energy", "field_power_instant",
                         "field_energy_and_power_instant", "get_samples_total_power",
                         "get_samples_gpu_utilization"):
@@ -539,8 +612,14 @@ def render(report):
         lines.append(f"\n-- lag behind a square-wave load (period {probe.get('settings', {}).get('square_period_s')} s; "
                      f"identifiable only modulo the period):")
         for g, s in report["square"].items():
-            lines.append(f"  gpu{g}: energy counter {s['energy_counter_lag_s']} s, "
-                         f"instant power {s['power_instant_lag_s']} s")
+            fit = s.get("energy_counter_fit") or {}
+            lines.append(f"  gpu{g}: energy counter {s['energy_counter_lag_s']} s by fit "
+                         f"(on {fit.get('on_w')} W, off "
+                         f"{fit.get('off_w')} W, {fit.get('steps')} steps)")
+            if "energy_counter_lag_correlation_s" in s:
+                lines.append(f"        by correlation {s['energy_counter_lag_correlation_s']} s "
+                             "(coarse: cannot resolve less than about half a counter step)")
+            lines.append(f"        instant power {s['power_instant_lag_s']} s")
     for label in ("samples_load", "square_samples"):
         trace = report.get(label)
         if not trace:

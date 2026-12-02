@@ -27,9 +27,16 @@ The second set ("v2" phases), prompted by the first run's results:
   - whether polling NVML slows the workload: throughput of compute-bound,
     launch-bound and CUDA-graph loads with and without a sampler running.
 
+The core checks (energy update interval, read cost, under-count, lag,
+parallel reads, interference) go through the gpu_metrics Backend interface, so
+the same procedure characterises any backend: run it with --backend amdsmi
+once that backend exists. Phases that use NVML-only calls (field value
+timestamps, nvmlDeviceGetSamples) are skipped, and recorded as skipped, on any
+other backend.
+
 Run on a GPU node, with nothing else using the GPUs:
 
-    python3 probe.py --out DIR [--phases all|v1|v2|NAME,...] [--phase-seconds 30]
+    python3 probe.py --out DIR [--backend nvml] [--phases all|v1|v2|NAME,...]
 
 Writes raw data and report.json / report.txt to DIR, and prints the report.
 Each phase is independent: one that fails is recorded and the rest still run.
@@ -57,7 +64,8 @@ for root in (HERE, HERE.parents[1]):
 else:
     sys.exit("cannot find the gpu_metrics package")
 
-from gpu_metrics.backends.nvml import VALUE_MEMBERS, NvmlBackend  # noqa: E402
+from gpu_metrics.backends import open_backend  # noqa: E402
+from gpu_metrics.backends.nvml import VALUE_MEMBERS  # noqa: E402
 
 import analyse  # noqa: E402
 
@@ -86,6 +94,8 @@ V2_PHASES = ("samples_load", "parallel_energy", "square_samples",
              *(f"interference_{k}" for k in LOAD_KINDS))
 PHASES = V1_PHASES + V2_PHASES
 PHASE_GROUPS = {"all": PHASES, "v1": V1_PHASES, "v2": V2_PHASES}
+# Phases that call NVML directly; skipped on any other backend.
+NVML_ONLY_PHASES = ("fields_load", "get_samples_load", "samples_load", "square_samples")
 LOAD_PHASES = ("load_fast", "load_slow", "call_cost_load", "fields_load",
                "get_samples_load", "samples_load", "parallel_energy")
 SQUARE_PHASES = ("square_fast", "square_samples")
@@ -168,13 +178,21 @@ def nvml_error_code(exc):
     return getattr(exc, "value", None)
 
 
-def time_energy_calls(nvml, handle, end):
-    """Read energy on one handle back to back until `end`; per-call wall and
+def read_energy(backend, device):
+    """One energy read through the backend; raises if it gives no value."""
+    values, errors = backend.read(device, ["energy_mj"])
+    if "energy_mj" not in values:
+        raise RuntimeError(f"energy_mj unreadable on device {device}: {errors.get('energy_mj')}")
+    return values["energy_mj"]
+
+
+def time_energy_calls(backend, device, end):
+    """Read energy on one device back to back until `end`; per-call wall and
     thread CPU times."""
     wall, cpu = [], []
     while time.time() < end:
         t0, c0 = time.perf_counter(), time.thread_time()
-        nvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+        read_energy(backend, device)
         cpu.append(time.thread_time() - c0)
         wall.append(time.perf_counter() - t0)
     return wall, cpu
@@ -185,16 +203,14 @@ def energy_summary(wall, cpu, seconds):
             "calls_per_s": round(len(wall) / seconds, 1)}
 
 
-def energy_worker(gpu, seconds, start_at, out):
+def energy_worker(backend_name, gpu, seconds, start_at, out):
     """--energy-worker: read energy on one GPU from its own process."""
-    import pynvml
-    pynvml.nvmlInit()
+    backend, _ = open_backend(backend_name)
     try:
-        handle = pynvml.nvmlDeviceGetHandleByIndex(gpu)
         time.sleep(max(0.0, start_at - time.time()))
-        wall, cpu = time_energy_calls(pynvml, handle, start_at + seconds)
+        wall, cpu = time_energy_calls(backend, gpu, start_at + seconds)
     finally:
-        pynvml.nvmlShutdown()
+        backend.close()
     result = {"gpu": gpu, **energy_summary(wall, cpu, seconds)}
     Path(out).write_text(json.dumps(result))
     return 0
@@ -202,7 +218,7 @@ def energy_worker(gpu, seconds, start_at, out):
 
 class Probe:
     def __init__(self, out, phase_s, square_period, warmup_s, phases,
-                 parallel_s=5.0, interference_s=10.0):
+                 parallel_s=5.0, interference_s=10.0, backend="nvml"):
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         self.phase_s = phase_s
@@ -211,20 +227,25 @@ class Probe:
         self.wanted = list(phases)
         self.parallel_s = parallel_s
         self.interference_s = interference_s
-        self.backend = NvmlBackend()
-        self.backend.open()
-        self.nvml = self.backend._nvml
-        self.handles = self.backend._handles
+        self.backend, attempts = open_backend(backend)
+        # NVML-only phases use the library and device handles directly.
+        self.nvml = getattr(self.backend, "_nvml", None) if self.backend.name == "nvml" else None
+        self.handles = getattr(self.backend, "_handles", []) if self.nvml else []
         self.devices = self.backend.devices()
+        self.n = len(self.devices)
         self.meta = {
             "host": os.environ.get("k8s_node_name") or os.uname().nodename,
+            "backend": self.backend.name,
+            "backend_attempts": attempts,
             "backend_info": self.backend.info(),
+            "metric_sources": self.backend.metric_sources(),
             "devices": self.devices,
             "settings": {"phase_s": phase_s, "square_period_s": square_period,
                          "warmup_s": warmup_s, "parallel_s": parallel_s,
                          "interference_s": interference_s, "phases": self.wanted,
                          "cpu_limit_cores": cpu_limit(), "cpu_count": os.cpu_count()},
             "phases": {},
+            "skipped": {},
             "errors": {},
             "samples_windows": {},
             "interference": {},
@@ -239,6 +260,11 @@ class Probe:
 
     def phase(self, name, fn, *args):
         if name not in self.wanted:
+            return
+        if name in NVML_ONLY_PHASES and self.nvml is None:
+            self.meta["skipped"][name] = f"uses NVML-only calls; backend is {self.backend.name}"
+            log(f"phase {name} skipped: NVML only")
+            self._save_meta()
             return
         log(f"phase {name}")
         started = time.time()
@@ -264,26 +290,31 @@ class Probe:
 
     def call_cost(self, label, reps=200):
         """Time each metric's query on device 0, a whole read of every
-        metric on every device, and the bare energy, field value and
-        GetSamples calls."""
-        n, h0 = self.nvml, self.handles[0]
+        metric on every device, and an energy read with its CPU time; on
+        NVML also the bare energy, field value and GetSamples calls."""
         names = [m.name for m in self.backend.metrics()]
         result = {"per_metric_device0": {}}
         for name in names:
             result["per_metric_device0"][name] = self._time(lambda: self.backend.read(0, [name]), reps)
 
         def read_all():
-            for d in range(len(self.handles)):
+            for d in range(self.n):
                 self.backend.read(d, names)
         result["all_metrics_all_devices"] = self._time(read_all, max(10, reps // 10))
         wall, cpu = [], []
         for _ in range(reps):
             t0, c0 = time.perf_counter(), time.thread_time()
-            n.nvmlDeviceGetTotalEnergyConsumption(h0)
+            read_energy(self.backend, 0)
             cpu.append(time.thread_time() - c0)
             wall.append(time.perf_counter() - t0)
-        result["bare_energy_call"] = summarise_us(wall)
-        result["bare_energy_call_cpu"] = summarise_us(cpu)
+        result["energy_read"] = summarise_us(wall)
+        result["energy_read_cpu"] = summarise_us(cpu)
+        if self.nvml is None:
+            (self.out / f"call_cost_{label}.json").write_text(json.dumps(result, indent=1))
+            return
+        n, h0 = self.nvml, self.handles[0]
+        result["bare_energy_call"] = self._time(
+            lambda: n.nvmlDeviceGetTotalEnergyConsumption(h0), reps)
         for key, ids in (("field_energy", [FIELD_ENERGY]),
                          ("field_power_instant", [FIELD_POWER_INSTANT]),
                          ("field_energy_and_power_instant", [FIELD_ENERGY, FIELD_POWER_INSTANT])):
@@ -300,7 +331,7 @@ class Probe:
         (self.out / f"call_cost_{label}.json").write_text(json.dumps(result, indent=1))
 
     def _sampler_cmd(self, out_name, metrics, interval, duration, every_tick=False):
-        cmd = [sys.executable, "-m", "gpu_metrics", "--backend", "nvml",
+        cmd = [sys.executable, "-m", "gpu_metrics", "--backend", self.backend.name,
                "--out", str(self.out / out_name), "--interval", str(interval),
                "--duration", str(duration)]
         if metrics:
@@ -360,9 +391,9 @@ class Probe:
     def _energy_now(self):
         """{gpu: (time, mJ)} read once per GPU; the time is the call's midpoint."""
         result = {}
-        for d, h in enumerate(self.handles):
+        for d in range(self.n):
             t0 = time.time()
-            e = self.nvml.nvmlDeviceGetTotalEnergyConsumption(h)
+            e = read_energy(self.backend, d)
             result[d] = ((t0 + time.time()) / 2, e)
         return result
 
@@ -420,7 +451,7 @@ class Probe:
 
         def work(d):
             time.sleep(max(0.0, start_at - time.time()))
-            results[d] = time_energy_calls(self.nvml, self.handles[d], end)
+            results[d] = time_energy_calls(self.backend, d, end)
 
         threads = [threading.Thread(target=work, args=(d,)) for d in devices]
         for t in threads:
@@ -433,11 +464,12 @@ class Probe:
         """The same, from one process per GPU."""
         start_at = time.time() + 5.0  # leaves time for Python and nvmlInit
         procs, paths = [], []
-        for d in range(len(self.handles)):
+        for d in range(self.n):
             path = self.out / f"parallel_energy_worker{d}.json"
             paths.append(path)
             procs.append(subprocess.Popen(
-                [sys.executable, str(HERE / "probe.py"), "--energy-worker", str(d),
+                [sys.executable, str(HERE / "probe.py"), "--backend", self.backend.name,
+                 "--energy-worker", str(d),
                  "--seconds", str(seconds), "--start-at", str(start_at), "--out", str(path)],
                 env=self._env()))
         result = {}
@@ -450,7 +482,7 @@ class Probe:
         """Energy-read cost on each GPU alone, then on every GPU at once from
         threads and from processes, then a sequential sweep of every GPU."""
         s = self.parallel_s
-        n = len(self.handles)
+        n = self.n
         result = {"seconds": s, "solo": {}, "threads": None, "processes": None}
         for d in range(n):
             result["solo"][d] = self._energy_threads([d], s)[d]
@@ -463,8 +495,8 @@ class Probe:
         end = time.time() + s
         while time.time() < end:
             t0 = time.perf_counter()
-            for h in self.handles:
-                self.nvml.nvmlDeviceGetTotalEnergyConsumption(h)
+            for d in range(n):
+                read_energy(self.backend, d)
             sweeps.append(time.perf_counter() - t0)
         result["sequential_sweep"] = summarise_us(sweeps)
         (self.out / "parallel_energy.json").write_text(json.dumps(result, indent=1))
@@ -523,7 +555,10 @@ class Probe:
                 cmd += ["--period", str(period), "--log", str(self.out / f"{tag}_gpu{d['index']}.jsonl")]
             if report is not None:
                 cmd += ["--report", str(self.out / f"{report}_gpu{d['index']}.jsonl")]
-            procs.append(subprocess.Popen(cmd, env=self._env(CUDA_VISIBLE_DEVICES=d["uuid"])))
+            # Select the GPU by UUID where known: CUDA's own index order need
+            # not match the monitoring library's.
+            procs.append(subprocess.Popen(
+                cmd, env=self._env(CUDA_VISIBLE_DEVICES=str(d.get("uuid") or d["index"]))))
         return procs
 
     @staticmethod
@@ -585,6 +620,8 @@ class Probe:
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", required=True)
+    parser.add_argument("--backend", default="nvml",
+                        help="gpu_metrics backend to characterise (default: nvml)")
     parser.add_argument("--phases", default="all",
                         help=f"comma-separated phase names, or the groups {', '.join(PHASE_GROUPS)} "
                              "(default: all)")
@@ -600,13 +637,13 @@ def main():
     args = parser.parse_args()
 
     if args.energy_worker is not None:
-        return energy_worker(args.energy_worker, args.seconds, args.start_at, args.out)
+        return energy_worker(args.backend, args.energy_worker, args.seconds, args.start_at, args.out)
     try:
         phases = parse_phases(args.phases)
     except ValueError as e:
         parser.error(str(e))
     probe = Probe(args.out, args.phase_seconds, args.square_period, args.warmup_seconds,
-                  phases, args.parallel_seconds, args.interference_seconds)
+                  phases, args.parallel_seconds, args.interference_seconds, args.backend)
     probe.run()
     report = analyse.analyse(args.out)
     print(analyse.render(report), flush=True)

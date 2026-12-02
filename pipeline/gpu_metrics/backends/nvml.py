@@ -2,12 +2,14 @@
 
 Each metric comes from one NVML query. Queries that return several metrics at
 once (utilisation, field values) are made once per read for all of them. Energy
-is read first, so it is the value closest to the row's timestamp.
+is read first. The sampler stamps each row at the midpoint of the whole read
+(about 9.5 ms for every metric on H200), so energy alone (--metrics energy_mj)
+is the choice when a stage's boundaries need to be placed more precisely.
 """
 
 from __future__ import annotations
 
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..metrics import CATALOGUE, Metric
 from .base import Backend, BackendUnavailable, ReadResult
@@ -42,6 +44,53 @@ NVML_TEMPERATURE_GPU = 0
 NVML_PERF_POLICY_POWER = 0
 NVML_PERF_POLICY_THERMAL = 1
 
+# GPM (GPU performance monitoring, Hopper and newer) metric IDs:
+# NVML_GPM_METRIC_SM_UTIL, _SM_OCCUPANCY, _ANY_TENSOR_UTIL, _DRAM_BW_UTIL.
+GPM_METRICS = {
+    "sm_active_pct": 2,
+    "sm_occupancy_pct": 3,
+    "tensor_active_pct": 5,
+    "dram_bw_pct": 10,
+}
+NVML_GPM_METRICS_GET_VERSION = 1
+NVML_VOLATILE_ECC = 0
+NVML_MEMORY_ERROR_TYPE_CORRECTED = 0
+NVML_MEMORY_ERROR_TYPE_UNCORRECTED = 1
+
+# Where each metric comes from and what it covers, as NVML documents it.
+SOURCES = {
+    "energy_mj": "nvmlDeviceGetTotalEnergyConsumption: the GPU's total energy since "
+                 "the driver was last loaded, for the whole board as NVML defines it. "
+                 "Updates about every 100 ms on H100 and H200.",
+    "power_mw": "nvmlDeviceGetPowerUsage: a 1 s average on Ampere (except GA100) and "
+                "newer, instantaneous on older GPUs.",
+    "power_instant_mw": "field NVML_FI_DEV_POWER_INSTANT (186): a short-window reading, "
+                        "updated about every 100 ms on H200 and trailing the load by "
+                        "about 75 ms there (the energy counter itself showed no lag).",
+    "util_gpu_pct": "nvmlDeviceGetUtilizationRates().gpu: share of the last sample period "
+                    "(1/6 s to 1 s) with a kernel running.",
+    "util_mem_pct": "nvmlDeviceGetUtilizationRates().memory: share of the last sample period "
+                    "with device memory being read or written.",
+    "mem_used_bytes": "nvmlDeviceGetMemoryInfo().used",
+    "clock_sm_mhz": "nvmlDeviceGetClockInfo(NVML_CLOCK_SM)",
+    "clock_mem_mhz": "nvmlDeviceGetClockInfo(NVML_CLOCK_MEM)",
+    "temp_gpu_c": "nvmlDeviceGetTemperature(NVML_TEMPERATURE_GPU)",
+    "temp_mem_c": "field NVML_FI_DEV_MEMORY_TEMP (82)",
+    "pstate": "nvmlDeviceGetPerformanceState",
+    "clocks_event_reasons": "nvmlDeviceGetCurrentClocksEventReasons (or ...ThrottleReasons "
+                            "on older drivers)",
+    "violation_power_ns": "nvmlDeviceGetViolationStatus(NVML_PERF_POLICY_POWER)",
+    "violation_thermal_ns": "nvmlDeviceGetViolationStatus(NVML_PERF_POLICY_THERMAL)",
+    "pcie_tx_bytes": "field NVML_FI_DEV_PCIE_COUNT_TX_BYTES (197)",
+    "pcie_rx_bytes": "field NVML_FI_DEV_PCIE_COUNT_RX_BYTES (198)",
+    "nvlink_tx_kib": "field NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX (138), all links",
+    "nvlink_rx_kib": "field NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX (139), all links",
+    "sm_active_pct": "GPM NVML_GPM_METRIC_SM_UTIL between this read and the previous",
+    "sm_occupancy_pct": "GPM NVML_GPM_METRIC_SM_OCCUPANCY between this read and the previous",
+    "tensor_active_pct": "GPM NVML_GPM_METRIC_ANY_TENSOR_UTIL between this read and the previous",
+    "dram_bw_pct": "GPM NVML_GPM_METRIC_DRAM_BW_UTIL between this read and the previous",
+}
+
 # A source makes one NVML query for the metrics it provides that were asked for.
 Source = Tuple[Tuple[str, ...], Callable[[object, List[str]], ReadResult]]
 
@@ -58,6 +107,9 @@ class NvmlBackend(Backend):
         self._nvml = nvml
         self._handles: list = []
         self._sources: List[Source] = []
+        # Per device index: [previous GPM sample, spare sample], if supported.
+        self._gpm: Dict[int, list] = {}
+        self._index: Dict[int, int] = {}
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -83,9 +135,39 @@ class NvmlBackend(Backend):
         if not self._handles:
             self.close()
             raise BackendUnavailable("NVML sees no GPUs")
-        self._sources = self._build_sources()
+        self._index = {id(h): i for i, h in enumerate(self._handles)}
+        try:
+            self._sources = self._build_sources()
+        except Exception as e:
+            self.close()
+            raise BackendUnavailable(f"this pynvml lacks a call the backend needs: {e}")
+        self._open_gpm()
+
+    def _open_gpm(self) -> None:
+        """Take a first GPM sample on each device that supports GPM, so the
+        first read has a previous sample to measure from."""
+        n = self._nvml
+        if not all(hasattr(n, f) for f in ("nvmlGpmQueryDeviceSupport", "nvmlGpmSampleAlloc",
+                                           "nvmlGpmSampleGet", "nvmlGpmMetricsGet")):
+            return
+        for i, h in enumerate(self._handles):
+            try:
+                if not n.nvmlGpmQueryDeviceSupport(h).isSupportedDevice:
+                    continue
+                first, spare = n.nvmlGpmSampleAlloc(), n.nvmlGpmSampleAlloc()
+                n.nvmlGpmSampleGet(h, first)
+                self._gpm[i] = [first, spare]
+            except Exception:
+                continue
 
     def close(self) -> None:
+        for samples in self._gpm.values():
+            for sample in samples:
+                try:
+                    self._nvml.nvmlGpmSampleFree(sample)
+                except Exception:
+                    pass
+        self._gpm = {}
         try:
             self._nvml.nvmlShutdown()
         except Exception:
@@ -123,8 +205,50 @@ class NvmlBackend(Backend):
                 "power_limit_mw": get(lambda: n.nvmlDeviceGetEnforcedPowerLimit(h)),
                 "clock_sm_max_mhz": get(lambda: n.nvmlDeviceGetMaxClockInfo(h, NVML_CLOCK_SM)),
                 "clock_mem_max_mhz": get(lambda: n.nvmlDeviceGetMaxClockInfo(h, NVML_CLOCK_MEM)),
+                # Configuration that changes what a run measures.
+                "power_limit_default_mw": get(lambda: n.nvmlDeviceGetPowerManagementDefaultLimit(h)),
+                "persistence_mode": get(lambda: n.nvmlDeviceGetPersistenceMode(h)),
+                "compute_mode": get(lambda: n.nvmlDeviceGetComputeMode(h)),
+                "ecc_mode": get(lambda: n.nvmlDeviceGetEccMode(h)[0]),
+                "mig_mode": get(lambda: n.nvmlDeviceGetMigMode(h)[0]),
+                "gpm_supported": i in self._gpm,
             })
         return out
+
+    def processes(self, device: int) -> Optional[List[dict]]:
+        n = self._nvml
+        procs = n.nvmlDeviceGetComputeRunningProcesses(self._handles[device])
+        out = []
+        for p in procs:
+            used = getattr(p, "usedGpuMemory", None)
+            out.append({
+                "pid": p.pid,
+                # NVML reports "not available" (e.g. under some containers) as None
+                # or an all-ones value.
+                "used_memory_bytes": used if isinstance(used, int) and used < 2**64 - 1 else None,
+                "name": self._best_effort(lambda: _text(n.nvmlSystemGetProcessName(p.pid))),
+            })
+        return out
+
+    def health(self, device: int) -> Dict[str, object]:
+        n, h = self._nvml, self._handles[device]
+        get = self._best_effort
+        out = {
+            "ecc_corrected_volatile": get(lambda: n.nvmlDeviceGetTotalEccErrors(
+                h, NVML_MEMORY_ERROR_TYPE_CORRECTED, NVML_VOLATILE_ECC)),
+            "ecc_uncorrected_volatile": get(lambda: n.nvmlDeviceGetTotalEccErrors(
+                h, NVML_MEMORY_ERROR_TYPE_UNCORRECTED, NVML_VOLATILE_ECC)),
+            "pcie_replays": get(lambda: n.nvmlDeviceGetPcieReplayCounter(h)),
+        }
+        rows = get(lambda: n.nvmlDeviceGetRemappedRows(h))
+        if rows is not None:
+            out.update(remapped_rows_corrected=rows[0], remapped_rows_uncorrected=rows[1],
+                       remap_pending=rows[2], remap_failure=rows[3])
+        return {k: v for k, v in out.items() if v is not None}
+
+    def metric_sources(self) -> Dict[str, str]:
+        provided = {m.name for m in self.metrics()}
+        return {name: text for name, text in SOURCES.items() if name in provided}
 
     def metrics(self) -> List[Metric]:
         provided = {name for names, _ in self._sources for name in names}
@@ -191,7 +315,30 @@ class NvmlBackend(Backend):
                     got[name] = getattr(r.value, VALUE_MEMBERS[r.valueType])
             return got, failed
 
-        return [
+        def gpm(h, asked):
+            i = self._index[id(h)]
+            if i not in self._gpm:
+                raise RuntimeError("GPM not supported on this GPU")
+            previous, spare = self._gpm[i]
+            n.nvmlGpmSampleGet(h, spare)
+            request = n.c_nvmlGpmMetricsGet_t()
+            request.version = NVML_GPM_METRICS_GET_VERSION
+            request.numMetrics = len(asked)
+            request.sample1, request.sample2 = previous, spare
+            for k, name in enumerate(asked):
+                request.metrics[k].metricId = GPM_METRICS[name]
+            n.nvmlGpmMetricsGet(request)
+            self._gpm[i] = [spare, previous]  # this sample is the next read's previous
+            got, failed = {}, {}
+            for k, name in enumerate(asked):
+                m = request.metrics[k]
+                if m.nvmlReturn != 0:
+                    failed[name] = self._error_string(m.nvmlReturn)
+                else:
+                    got[name] = m.value
+            return got, failed
+
+        sources = [
             one("energy_mj", n.nvmlDeviceGetTotalEnergyConsumption),
             one("power_mw", n.nvmlDeviceGetPowerUsage),
             (("util_gpu_pct", "util_mem_pct"), utilisation),
@@ -207,6 +354,9 @@ class NvmlBackend(Backend):
                 lambda h: n.nvmlDeviceGetViolationStatus(h, NVML_PERF_POLICY_THERMAL).violationTime),
             (tuple(FIELDS), fields),
         ]
+        if hasattr(n, "nvmlGpmMetricsGet") and hasattr(n, "c_nvmlGpmMetricsGet_t"):
+            sources.append((tuple(GPM_METRICS), gpm))
+        return sources
 
     # -- helpers ------------------------------------------------------------
 

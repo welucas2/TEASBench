@@ -1,9 +1,13 @@
 #!/bin/python3
 
+import base64
+import io
+import tarfile
 import yaml
 import os
 import re
 import subprocess
+from pathlib import Path
 from utils import (needs_login_node_driver, swe_bench_lite_on_k8s, get_run_name,
                    k8s_friendlify, results_repo_dir, benchmark_family, site_of,
                    compatibility_preflight_fields, study_fields, STUDY_ID,
@@ -243,9 +247,9 @@ class Template:
 
 
     def _moe(self, config, parameters, matching_rules):
-        """MoE family: server+client split, engine-keyed image. Returns
-        exactly the replacements the pre-refactor single get() produced,
-        unchanged, so generated MoE YAMLs stay byte-identical."""
+        """MoE family: server+client split, engine-keyed image. Returns the
+        replacements the pre-refactor single get() produced, plus the GPU
+        metrics setup (gpu_metrics_setup), which depends only on the site."""
         server_cmd = self.build_command("server", config, parameters, matching_rules)
         client_cmd = self.build_command("client", config, parameters, matching_rules)
 
@@ -369,6 +373,7 @@ class Template:
             "@study_publish_success@": study_publish_success,
             "@study_terminal_validation@": study_terminal_validation,
             "@run_dir@": run_dir,
+            "@gpu_metrics_setup@": gpu_metrics_setup(site_of(parameters)),
             "@image_name@": image_name,
             "@extra_container_env@": extra_env,
             "@download_arena_hard_baseline_answers@": arena_dl,
@@ -571,3 +576,98 @@ class Template:
 
 
         return job_config
+
+
+# -- GPU metrics (pipeline/gpu_metrics) in the MoE job ---------------------------
+
+GPU_METRICS_DIR = Path(__file__).resolve().parent / "gpu_metrics"
+
+
+def gpu_metrics_bundle() -> str:
+    """base64 of a .tar.gz of the gpu_metrics package, built deterministically
+    (sorted, zero mtimes and owners) so a given checkout always generates the
+    same YAML. The job runs exactly the code that generated it."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
+        for path in sorted(GPU_METRICS_DIR.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            info = tar.gettarinfo(str(path), arcname=str(path.relative_to(GPU_METRICS_DIR.parent)))
+            info.mtime = 0
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            with open(path, "rb") as f:
+                tar.addfile(info, f)
+    # gzip stores a timestamp too; zero it for a reproducible bundle.
+    data = bytearray(buf.getvalue())
+    data[4:8] = b"\0\0\0\0"
+    return base64.b64encode(bytes(data)).decode()
+
+
+def gpu_metrics_setup(site: dict) -> str:
+    """Bash for the start of the MoE job: unpack gpu_metrics, start the samplers
+    and define the functions the template calls at each stage boundary:
+
+        gm_mark NAME   the stage NAME begins (setup, load, benchmark, shutdown)
+        gm_idle        the idle baseline stage: a pause with the GPUs untouched
+        gm_finish      end the last stage, stop the samplers, write gpu_summary.json
+
+    With GPU metrics off for the site, the functions do nothing. Nothing here
+    can fail the job: every failure is logged to $RUN_DIR/gpu_metrics.log."""
+    cfg = site.get("gpu_metrics") or {}
+    if not cfg.get("enabled"):
+        return ("# GPU metrics are off for this site (configs/sites/*.yaml gpu_metrics).\n"
+                "gm_mark() { :; }\n"
+                "gm_idle() { :; }\n"
+                "gm_finish() { :; }")
+    interval = float(cfg.get("interval_s", 1))
+    idle = int(cfg.get("idle_seconds", 30))
+    host = bool(cfg.get("host", True))
+    samples = ['--samples "$RUN_DIR/gpu_metrics.csv.gz"']
+    lines = [
+        "# GPU metrics (pipeline/gpu_metrics): sampled through the job, summarised per",
+        "# stage at the end. None of this can fail the job.",
+        "GM_DIR=/dev/shm/gpu_metrics",
+        "GM_LOG=$RUN_DIR/gpu_metrics.log",
+        "GM_STAGES=$RUN_DIR/gpu_stages.jsonl",
+        "mkdir -p $GM_DIR",
+        f"echo {gpu_metrics_bundle()} | base64 -d | tar -xz -C $GM_DIR >> $GM_LOG 2>&1 \\",
+        '    || echo "[gpu_metrics] could not unpack the sampler" >> $GM_LOG',
+        "# nvidia-ml-py goes in a directory of its own, so the server's packages are untouched.",
+        'python3 -c "import pynvml" 2> /dev/null \\',
+        "    || python3 -m pip install -q --target $GM_DIR/deps nvidia-ml-py >> $GM_LOG 2>&1 \\",
+        '    || echo "[gpu_metrics] could not install nvidia-ml-py" >> $GM_LOG',
+        'gm_py() { PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 "$@"; }',
+        "# Started directly, not through gm_py, so $! is the sampler itself and",
+        "# gm_finish's kill reaches it.",
+        f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics --out "$RUN_DIR/gpu_metrics.csv.gz" --interval {interval} >> $GM_LOG 2>&1 &',
+        "GM_PIDS=$!",
+    ]
+    if host:
+        samples.append('--samples "$RUN_DIR/host_metrics.csv.gz"')
+        lines += [
+            f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics --backend host --out "$RUN_DIR/host_metrics.csv.gz" --interval {interval} >> $GM_LOG 2>&1 &',
+            'GM_PIDS="$GM_PIDS $!"',
+        ]
+    baseline = "--baseline idle " if idle > 0 else ""
+    lines += [
+        'gm_mark() { gm_py -m gpu_metrics.stages --file "$GM_STAGES" "$@" >> $GM_LOG 2>&1 || true; }',
+        (f"gm_idle() {{ gm_mark idle; sleep {idle}; }}" if idle > 0 else "gm_idle() { :; }"),
+        "gm_finish() {",
+        "    gm_mark --end",
+        "    kill $GM_PIDS 2> /dev/null || true",
+        "    wait $GM_PIDS 2> /dev/null || true",
+        f"    gm_py -m gpu_metrics.summary {' '.join(samples)} --stages \"$GM_STAGES\" {baseline}\\",
+        '        --out "$RUN_DIR/gpu_summary.json" >> $GM_LOG 2>&1 \\',
+        '        || echo "[gpu_metrics] no summary; see gpu_metrics.log"',
+        "}",
+        "# Wait (up to 30 s) for the GPU sampler's first readings, so the first",
+        "# stage starts inside them; its metadata appears once it has them, or",
+        "# once it has found nothing to sample.",
+        "for _ in $(seq 150); do",
+        '    [ -s "$RUN_DIR/gpu_metrics.meta.json" ] && break',
+        "    sleep 0.2",
+        "done",
+        "gm_mark setup",
+    ]
+    return "\n".join(lines)

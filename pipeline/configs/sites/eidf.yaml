@@ -62,3 +62,17 @@ gpu_products:
   A100: NVIDIA-A100-SXM4-80GB
   H100: NVIDIA-H100-80GB-HBM3
   H200: NVIDIA-H200
+
+# GPU metrics (pipeline/gpu_metrics) sampled through every MoE benchmark job:
+# energy and context (clocks, throttling, activity, memory, traffic) per stage
+# of the job, written to the run directory, with gpu_summary.json published to
+# the results repo. Sampling can never fail the job. idle_seconds is a pause,
+# with nothing running on the GPUs, whose power is the baseline that splits
+# each stage's energy into static and dynamic; 0 skips it (and the split).
+# host: also sample the host's CPU load, memory and, where readable, RAPL
+# CPU energy. A site without this section does not sample.
+gpu_metrics:
+  enabled: true
+  interval_s: 1
+  idle_seconds: 30
+  host: true

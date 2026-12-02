@@ -6,15 +6,20 @@ A run writes two files side by side:
       t,gpu,<metric>,<metric>,...
       1764000000.123456,0,52345678,301234,...
 
-      t is time.time() taken just before that device's metrics were read:
-      Unix wall time in seconds, the clock MoE-CAP stamps its forward passes
-      with (t_start/t_end). gpu is the backend's device index. An empty cell
+      t is time.time() at the midpoint of the read of that device's metrics:
+      Unix wall time in seconds, the clock the benchmarks use for their own
+      timings. gpu is the backend's device index. An empty cell
       means the value could not be read, never zero.
 
   <stem>.meta.json
       the schema version, the backend and its versions, each device's static
-      description, each column's unit, kind and meaning, what each device did
-      not support and why, the sampling settings, and the run's statistics.
+      description, each column's unit, kind and meaning, where the backend
+      gets each metric and what it covers (metric_sources), what each device
+      did not support and why, the sampling settings, and the run's
+      statistics, including read times and how often each counter changed.
+
+Schema v2 (this version) stamps rows at the read's midpoint; v1 stamped them
+just before the read.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ import os
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-SCHEMA = "teasbench.gpu_metrics.v1"
+SCHEMA = "teasbench.gpu_metrics.v2"
 
 
 def meta_path_for(samples_path) -> Path:
@@ -95,12 +100,19 @@ def _number(text: str):
         return float(text)
 
 
-def load_samples(path) -> Tuple[Optional[dict], List[dict]]:
+def load_samples(path, columns: Optional[Sequence[str]] = None,
+                 report: Optional[dict] = None) -> Tuple[Optional[dict], List[dict]]:
     """Read a samples file (.csv or .csv.gz), or the .meta.json beside one.
 
     Returns (meta, rows): meta is None if there is no metadata file; each row
     is a dict with t (float), gpu (int) and every metric column (int, float,
-    or None where the cell was empty).
+    or None where the cell was empty), or only the named columns if columns
+    is given (much less memory for a long run).
+
+    A sampler killed without warning can leave its last line cut short, or a
+    compressed file unfinished. Such a final line is skipped, and report (if
+    given) gets "truncated": True. A malformed line anywhere else, or a file
+    with no header, is a ValueError.
     """
     path = Path(path)
     meta = None
@@ -112,13 +124,34 @@ def load_samples(path) -> Tuple[Optional[dict], List[dict]]:
         if meta_path.exists():
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
     opener = gzip.open if path.name.endswith(".gz") else open
-    with opener(path, "rt", newline="", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        rows = []
-        for fields in reader:
-            row = {"t": float(fields[0]), "gpu": int(fields[1])}
-            for name, text in zip(header[2:], fields[2:]):
-                row[name] = _number(text)
-            rows.append(row)
+    rows: List[dict] = []
+    bad_line = None
+    truncated = False
+    try:
+        with opener(path, "rt", newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if not header or header[:2] != ["t", "gpu"]:
+                raise ValueError(f"{path}: not a samples file (no t,gpu header)")
+            wanted = [(i, name) for i, name in enumerate(header) if i >= 2
+                      and (columns is None or name in columns)]
+            for lineno, fields in enumerate(reader, start=2):
+                if bad_line is not None:
+                    raise ValueError(bad_line)
+                try:
+                    if len(fields) != len(header):
+                        raise ValueError(f"{len(fields)} fields, expected {len(header)}")
+                    row = {"t": float(fields[0]), "gpu": int(fields[1])}
+                    for i, name in wanted:
+                        row[name] = _number(fields[i])
+                except ValueError as e:
+                    bad_line = f"{path}: line {lineno}: {e}"
+                    continue
+                rows.append(row)
+    except EOFError:  # a compressed file cut short
+        truncated = True
+    if bad_line is not None:  # only the last line was bad: cut short
+        truncated = True
+    if report is not None:
+        report["truncated"] = truncated
     return meta, rows

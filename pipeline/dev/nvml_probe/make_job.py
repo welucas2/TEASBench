@@ -42,7 +42,7 @@ python3 -c "import pynvml" 2>/dev/null \\
     || uv pip install --system -q nvidia-ml-py
 nvidia-smi | tee "$OUT/nvidia-smi.txt"
 cd /dev/shm/nvml_probe
-python3 probe.py --out "$OUT" --phases {phases} --phase-seconds {phase_seconds} \\
+python3 probe.py --out "$OUT" --backend {backend} --phases {phases} --phase-seconds {phase_seconds} \\
     --square-period {square_period} 2>&1 | tee "$OUT/probe.log"
 echo "Results in $OUT"
 """
@@ -80,8 +80,10 @@ def default_memory(num_gpu: int) -> str:
 
 def make_job(site: dict, gpu: str, num_gpu: int, image: str,
              phase_seconds: float, square_period: float, phases: str = "all",
-             cpu: int | None = None, memory: str | None = None) -> dict:
+             cpu: int | None = None, memory: str | None = None,
+             backend: str = "nvml") -> dict:
     script = SCRIPT.format(bundle=bundle(), phases=shlex.quote(phases),
+                           backend=shlex.quote(backend),
                            phase_seconds=phase_seconds, square_period=square_period)
     metadata = {"generateName": f"nvml-probe-{gpu.lower()}x{num_gpu}-"}
     if site.get("queue"):
@@ -131,6 +133,8 @@ def main():
     parser.add_argument("--site", default="eidf")
     parser.add_argument("--image", default="vllm/vllm-openai:v0.16.0",
                         help="any image with python3, torch and CUDA (default: the MoE vLLM image)")
+    parser.add_argument("--backend", default="nvml",
+                        help="gpu_metrics backend the probe characterises (default: nvml)")
     parser.add_argument("--cpu", type=int,
                         help="CPU cores to request (default: 2 + 2 per GPU)")
     parser.add_argument("--memory",
@@ -153,7 +157,7 @@ def main():
         parser.error(f"--gpu must be one of {sorted(site['gpu_products'])}")
     job = make_job(site, args.gpu, args.num_gpu, args.image,
                    args.phase_seconds, args.square_period, args.phases,
-                   args.cpu, args.memory)
+                   args.cpu, args.memory, args.backend)
     output = Path(args.output or HERE / f"nvml-probe-{args.gpu.lower()}x{args.num_gpu}.yaml")
     output.write_text(yaml.safe_dump(job, sort_keys=False, width=1 << 20))
     print(f"Wrote {output}")
