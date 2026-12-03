@@ -16,6 +16,7 @@ PIPELINE_DIR = Path(__file__).resolve().parents[1] / "pipeline"
 sys.path.insert(0, str(PIPELINE_DIR))
 
 from gpu_metrics import stages, summary  # noqa: E402
+from gpu_metrics.backends.base import BackendUnavailable  # noqa: E402
 from gpu_metrics.backends.host import HostBackend  # noqa: E402
 from gpu_metrics.metrics import CATALOGUE  # noqa: E402
 from gpu_metrics.samples import SamplesWriter, meta_path_for, write_meta  # noqa: E402
@@ -199,29 +200,28 @@ class SummaryTest(unittest.TestCase):
 
     def test_merges_samplers_and_totals_only_what_counts(self):
         """Expected: a device in two samples files takes each metric from the
-        file that polled it most often; host RAPL zones marked not in_total
-        are summarised but left out of the host's total.
+        file that polled it most often; a device whose description says it is
+        not in_total is summarised but left out of its backend's total.
 
-        Check: GPU energy in a 0.1 s and a 1 s file; host zones package
-        (counted), core (nested, not counted)."""
+        Check: GPU energy in a 0.1 s and a 1 s file; a second backend with one
+        device counted and one marked not in_total."""
         fast, _ = energy_rows(lambda t: 300.0, T0, T0 + 4)
         slow = [r for r in fast if abs(((r[0] - T0) + 1e-9) % 1.0) < 1e-6]
         write_samples(self.dir / "fast.csv", fast, ["energy_mj"], interval=0.1)
         write_samples(self.dir / "slow.csv", slow, ["energy_mj"], interval=1.0)
-        package, _ = energy_rows(lambda t: 120.0, T0, T0 + 4, gpu=1)
-        core, _ = energy_rows(lambda t: 80.0, T0, T0 + 4, gpu=2)
-        write_samples(self.dir / "host.csv", package + core, ["energy_mj"], backend="host",
-                      devices=[{"index": 0, "in_total": False},
-                               {"index": 1, "role": "package", "in_total": True},
-                               {"index": 2, "role": "subzone", "in_total": False}])
+        counted, _ = energy_rows(lambda t: 120.0, T0, T0 + 4, gpu=0)
+        inside, _ = energy_rows(lambda t: 80.0, T0, T0 + 4, gpu=1)
+        write_samples(self.dir / "other.csv", counted + inside, ["energy_mj"], backend="mock",
+                      devices=[{"index": 0, "in_total": True},
+                               {"index": 1, "in_total": False}])
         self.mark(("run", T0 + 1), (None, T0 + 3))
         r = summary.summarise([self.dir / "slow.csv", self.dir / "fast.csv",
-                               self.dir / "host.csv"], self.stages)
+                               self.dir / "other.csv"], self.stages)
         self.assertTrue(r["devices"]["nvml0"]["metric_sources"]["energy_mj"].endswith("fast.csv"))
         totals = r["stages"][0]["totals"]
-        self.assertEqual(totals["host"]["devices"], ["host1"])
-        self.assertAlmostEqual(totals["host"]["power_w"], 120.0, delta=5.0)
-        self.assertIn("host2", r["stages"][0]["devices"])
+        self.assertEqual(totals["mock"]["devices"], ["mock0"])
+        self.assertAlmostEqual(totals["mock"]["power_w"], 120.0, delta=5.0)
+        self.assertIn("mock1", r["stages"][0]["devices"])
 
     def test_warnings_for_gaps_health_and_stray_processes(self):
         """Expected: a stage the samples cover poorly, health counters that
@@ -321,16 +321,6 @@ class HostBackendTest(unittest.TestCase):
         self.set_cpu(busy=1000, idle=9000)
         (self.root / "proc" / "meminfo").write_text(
             "MemTotal:       1000000 kB\nMemFree:  100000 kB\nMemAvailable:   600000 kB\n")
-        pc = self.root / "sys" / "class" / "powercap"
-        for zone, name, energy in (("intel-rapl:0", "package-0", 5_000_000),
-                                   ("intel-rapl:0:0", "core", 1_000_000),
-                                   ("intel-rapl:0:1", "dram", 2_000_000),
-                                   ("intel-rapl:1", "psys", 9_000_000)):
-            (pc / zone).mkdir(parents=True)
-            (pc / zone / "name").write_text(name + "\n")
-            (pc / zone / "energy_uj").write_text(f"{energy}\n")
-            (pc / zone / "max_energy_range_uj").write_text("10000000\n")
-        self.pc = pc
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -340,61 +330,30 @@ class HostBackendTest(unittest.TestCase):
         (self.root / "proc" / "stat").write_text(
             f"cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\ncpu0 1 0 0 1 0 0 0 0 0 0\n")
 
-    def test_devices_load_memory_and_zone_roles(self):
-        """Expected: device 0 is the host, with CPU load since the previous read
-        and memory in use; each RAPL zone is a device, and only packages and
-        DRAM count toward the host total.
+    def test_one_device_with_load_and_memory_and_no_energy(self):
+        """Expected: the host is one device, not counted in any energy total,
+        reporting CPU load since the previous read and memory in use; it
+        offers no energy, and asking for it is an error, not a value.
 
-        Check: a fake /proc and powercap tree; load 30% between two reads."""
+        Check: a fake /proc; load 30% between two reads."""
         b = HostBackend(root=str(self.root))
         b.open()
-        self.assertEqual([(d["name"], d["in_total"]) for d in b.devices()],
-                         [("host", False), ("RAPL package-0", True), ("RAPL core", False),
-                          ("RAPL dram", True), ("RAPL psys", False)])
+        self.assertEqual([(d["name"], d["in_total"]) for d in b.devices()], [("host", False)])
+        self.assertEqual([m.name for m in b.metrics()], ["cpu_util_pct", "host_mem_used_bytes"])
         self.set_cpu(busy=1000 + 300, idle=9000 + 700)
         values, errors = b.read(0, ["cpu_util_pct", "host_mem_used_bytes", "energy_mj"])
         self.assertAlmostEqual(values["cpu_util_pct"], 30.0)
         self.assertEqual(values["host_mem_used_bytes"], 400000 * 1024)
         self.assertIn("energy_mj", errors)
-        self.assertEqual(b.read(1, ["energy_mj"])[0], {"energy_mj": 5000})
 
-    def test_info_says_why_there_is_no_rapl(self):
-        """Expected: the backend's info records what /sys/class/powercap holds,
-        and how many zones are present and readable, so a run without RAPL
-        energy says why.
+    def test_without_proc_it_is_unavailable(self):
+        """Expected: on a system without /proc/stat (not Linux), opening the
+        host backend says it is unavailable.
 
-        Check: the fake tree (four zones, readable), then one without
-        powercap at all."""
-        b = HostBackend(root=str(self.root))
-        b.open()
-        info = b.info()
-        self.assertEqual((info["rapl_zones"], info["rapl_zones_readable"]), (4, 4))
-        self.assertIn("intel-rapl:0", info["powercap"])
-        import shutil
-        shutil.rmtree(self.root / "sys")
-        b = HostBackend(root=str(self.root))
-        b.open()
-        self.assertEqual((b.info()["rapl_zones"], b.info()["powercap"]), (0, "absent"))
-
-    def test_energy_survives_a_wrap_and_an_unreadable_zone_is_unsupported(self):
-        """Expected: when a zone's counter wraps, energy keeps increasing; a
-        zone that cannot be read (often root-only) is an error, not a value.
-
-        Check: the package counter goes 5 J -> 9 J -> 1 J with a 10 J range;
-        the dram zone's file cannot be read."""
-        b = HostBackend(root=str(self.root))
-        b.open()
-        self.assertEqual(b.read(1, ["energy_mj"])[0]["energy_mj"], 5000)
-        (self.pc / "intel-rapl:0" / "energy_uj").write_text("9000000\n")
-        self.assertEqual(b.read(1, ["energy_mj"])[0]["energy_mj"], 9000)
-        (self.pc / "intel-rapl:0" / "energy_uj").write_text("1000000\n")
-        self.assertEqual(b.read(1, ["energy_mj"])[0]["energy_mj"], 11000)
-        dram = self.pc / "intel-rapl:0:1" / "energy_uj"
-        dram.unlink()
-        dram.mkdir()  # reading a directory fails like a permission error
-        values, errors = b.read(3, ["energy_mj"])
-        self.assertEqual(values, {})
-        self.assertIn("energy_mj", errors)
+        Check: an empty root."""
+        (self.root / "proc" / "stat").unlink()
+        with self.assertRaisesRegex(BackendUnavailable, "needs Linux"):
+            HostBackend(root=str(self.root)).open()
 
 
 if __name__ == "__main__":

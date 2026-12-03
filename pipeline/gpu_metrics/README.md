@@ -210,14 +210,11 @@ comes sooner than that after the last one leaves the GPM cells empty. At
   that installed, which is part of the wiring step.
 - `amdsmi` is a stub. `open()` reports it unavailable. The docstring maps
   amdsmi calls onto the shared metric names.
-- `host` reads the host, not a GPU: device 0 is the host's CPU load
-  (`cpu_util_pct`) and memory in use (`host_mem_used_bytes`) from `/proc`,
-  and each RAPL zone in `/sys/class/powercap` is a device reporting
-  `energy_mj` (CPU packages and their DRAM count toward the host's total;
-  zones nested in a package and the platform zone do not). RAPL is the CPU's
-  own estimate for the CPU and memory, not the node, and is often readable
-  only by root; unreadable zones are reported unsupported. Run it as a
-  separate sampler (`--backend host`).
+- `host` reads the host, not a GPU: its one device is the host's CPU load
+  (`cpu_util_pct`) and memory in use (`host_mem_used_bytes`), from `/proc`,
+  for the whole node. It reports no energy: CPU energy from RAPL is hidden
+  from unprivileged pods, and was set aside. Run it as a separate sampler
+  (`--backend host`).
 - `mock` produces synthetic data for tests and wiring checks. It is only used
   when asked for by name.
 - `auto` tries `nvml`, then `amdsmi`; it never picks `host` or `mock`.
@@ -274,16 +271,61 @@ sampling began, poor coverage, and samplers that failed.
 A device sampled by two samplers (a fast energy-only one beside a slow one)
 takes each metric from the one that polled it most often.
 
+### The summary's format
+
+`gpu_summary.json` has the schema `teasbench.gpu_metrics_summary.v1`, fixed
+from the feature freeze (December 2026) so that summaries already in the
+results repo stay comparable. Fields may be added under v1. Renaming or
+removing a field, or changing what one means, needs v2.
+
+```
+schema, baseline, loaded_baseline, warnings[]
+inputs: samples[] (path, backend, status, error, poll_s, truncated, stats), stages
+stages[]: name, start, end, duration_s
+  totals.<backend>: energy_j, energy_j_bounds, power_w, devices[],
+                    static_energy_j, dynamic_energy_j,     (with --baseline)
+                    held_energy_j, active_energy_j         (with --loaded-baseline, from it on)
+  devices.<backend><index>: energy_j, energy_j_bounds, power_w, coverage,
+                    the same four splits, and metrics.<name>:
+                      gauges   mean, min, max
+                      counters delta, delta_bounds, rate_per_s (+ share_of_time for ns,
+                               wraps, may_have_missed_wraps when they apply)
+                      flags    share_of_time_set.<bit name>
+devices.<backend><index>: backend, description, in_total, metric_sources, health, processes
+```
+
+Units are in the names: joules, watts, seconds. Stage names in the EIDF
+MoE job are `setup`, `idle`, `load`, `ready`, `benchmark` and `shutdown`.
+Devices are keyed by backend and index (`nvml0`, `host0`), so a GPU's key
+says nothing about which GPU it is: its UUID is in `devices.<key>.description`.
+
+### Known limits
+
+- Process names are empty inside a pod. NVML reports host PIDs, which do
+  not exist in the pod's PID namespace; the PIDs and their GPU memory are
+  still right.
+- GPM's PCIe transmit rate reads 25 to 35% below the rate from NVML's PCIe
+  byte counter, steadily, on H100; the receive rates agree to about 1%.
+  The cause is not known. Use the byte counters for PCIe totals.
+- The loaded baseline is not quite flat: on one H100 it stepped from 120 W to
+  125 W partway through the ready stage, with no change in clocks,
+  temperatures or traffic. A 30 s ready stage averages this, leaving about
+  4% uncertainty in the active energy of a 20 s benchmark.
+- Idle power differs between GPUs of the same model (71, 72 and 77 W on three
+  H100s), so compare static energy between runs with care; active energy
+  is the comparable figure.
+
 ## In the EIDF MoE job
 
-`template.py` packs this package into every generated MoE job (so the job runs
-exactly the code that generated it), configured by the `gpu_metrics` section of
-the site profile (`configs/sites/eidf.yaml`: on or off, sampling interval, idle
-and ready baseline lengths, whether to sample the host). The job script:
+`template.py` adds GPU metrics to every generated MoE job, configured by the
+`gpu_metrics` section of the site profile (`configs/sites/eidf.yaml`: on or
+off, sampling interval, idle and ready baseline lengths, whether to sample the
+host, and optionally which repository to fetch from). The job script:
 
-1. unpacks the package in `/dev/shm/gpu_metrics`, and installs `nvidia-ml-py`
-   into a directory of its own if the image lacks `pynvml`, leaving the
-   server's packages untouched;
+1. fetches this package from GitHub, as the archive of the commit the job was
+   generated from (`GM_SOURCE` in the job), into `/dev/shm/gpu_metrics`, and
+   installs `nvidia-ml-py` into a directory of its own if the image lacks
+   `pynvml`, leaving the server's packages untouched;
 2. starts the GPU sampler and, if configured, the host sampler, and waits for
    the first readings;
 3. marks the stages: `setup` (environment, downloads), `idle` (a pause with
@@ -297,5 +339,14 @@ The run directory, archived to the PVC as usual, then holds
 `gpu_metrics.csv.gz` and `host_metrics.csv.gz` with their `.meta.json`,
 `gpu_stages.jsonl`, `gpu_summary.json` and `gpu_metrics.log`.
 `gpu_summary.json` is also published to the results repo. If anything in this
-fails (no GPU library, no RAPL access, a sampler that cannot start), it is
-logged in `gpu_metrics.log` and the benchmark carries on.
+fails (the fetch, no GPU library, a sampler that cannot start),
+it is logged in `gpu_metrics.log` and the benchmark carries on; if the fetch
+fails, the job has no GPU metrics at all.
+
+Fetching rather than embedding keeps the job YAML readable, and ties every run
+to a commit anyone can look up. The price is that the commit must be pushed
+before the job runs. `generate.py` warns when the commit is on no remote
+branch it knows of, and when `pipeline/gpu_metrics` has uncommitted changes
+(the job would run the committed code, not those). The repository is the
+remote holding the commit, origin first, unless the site profile sets
+`gpu_metrics.repo`.

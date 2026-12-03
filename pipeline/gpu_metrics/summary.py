@@ -23,8 +23,8 @@ For every stage (gpu_metrics.stages) and every device in the samples:
 - Coverage: the share of the stage the samples cover, less any stretch the
   sampler recorded as not polled.
 
-Totals per backend add the energy of every device that counts toward it (GPUs;
-for the host, CPU packages and memory, not zones nested inside them). With
+Totals per backend add the energy of every device that counts toward it (every
+GPU; a device whose description sets in_total false is left out). With
 --baseline STAGE, each device's mean power in that stage (say, idle before the
 server starts) splits every stage's energy into static (that power for the
 stage's duration) and dynamic (the rest). With --loaded-baseline STAGE too,

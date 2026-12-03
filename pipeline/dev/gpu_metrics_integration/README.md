@@ -1,0 +1,224 @@
+# GPU metrics: feature freeze and integration testing
+
+This is the plan for taking GPU metrics (`pipeline/gpu_metrics/`) from smoke
+tests to integration testing in the EIDF MoE pipeline. It says what is frozen
+and what is in scope, records the decisions taken on the questions left open
+by the smoke tests, and lists the integration tests with what each must show.
+
+## Where things stand
+
+The smoke tests are done. Three runs passed every check apart from a warning
+about RAPL CPU energy, since taken out:
+
+- vLLM on an A100;
+- SGLang on an H100, before and after the GPM fix;
+- SGLang on an H100 with the ready stage (run `20261203-1618`).
+
+On real hardware, every part now works:
+
+- energy per stage, which agrees with NVML's own power readings to within
+  0.5 W;
+- GPM activity, whose PCIe receive rates agree with the byte counters to
+  about 1%;
+- undoing the 32-bit PCIe counter wraps;
+- the ready stage, with its split of energy into static, held and active.
+
+The active energy of the benchmark agreed within 3% across two different
+H100s on two different nodes (1.27 kJ measured, 1.31 kJ estimated). Over the
+whole benchmark stage, the same two runs differed by 10%.
+
+## The freeze
+
+From the freeze, changes to `pipeline/gpu_metrics/` and to the GPU metrics
+parts of `template.py`, `templates/template.yaml` and `configs/sites/eidf.yaml`
+are bug fixes only. A fix found during integration testing reruns the tests
+it could affect.
+
+Frozen with it:
+
+- **The summary's format.** `gpu_summary.json` keeps the schema
+  `teasbench.gpu_metrics_summary.v1`, as written down in
+  `pipeline/gpu_metrics/README.md` ("The summary's format"). Fields may be
+  added; renaming or removing one, or changing what it means, needs v2.
+- **The stages.** The EIDF MoE job marks `setup`, `idle`, `load`, `ready`,
+  `benchmark` and `shutdown`, with 30 s idle and ready pauses.
+- **The way the job gets the code.** The job fetches `pipeline/gpu_metrics` from
+  GitHub, as the archive of the commit it was generated from. That commit
+  must be pushed before the job runs (see below).
+
+### Fetching the package rather than embedding it
+
+Until now the package travelled inside each job YAML as a base64 tarball. Jobs
+now fetch it, and these are the options that were weighed:
+
+| Option | Readable YAML | Needs | Ties the run to a commit | Notes |
+|---|---|---|---|---|
+| base64 tarball in the YAML (before) | no: one long encoded line | nothing at run time | only if the tree was clean | ran even uncommitted code |
+| **fetch the commit's archive from GitHub (chosen)** | yes: one URL with the commit | the commit pushed; network from the pod | always | no git or token needed (both repositories are public) |
+| `git clone` at the commit | yes | git in the image; the commit pushed | always | the SGLang image has no git until apt installs it, which comes later in setup |
+| Kubernetes ConfigMap holding the files | yes, in a separate object | a ConfigMap per commit, created at submit and cleaned up later | if named by commit | another object to manage |
+| copy on the PVC | yes | a copy kept up to date by hand | no | shared, so changeable under running jobs |
+| baked into a custom image (as for Vast.ai) | yes | our own EIDF images for every engine version | through the image | too heavy for EIDF, which runs the upstream images |
+
+The archive needs only `curl`, which the job already uses for its health
+check. So the samplers still start before `apt-get`, and the setup stage's
+energy is measured even when apt is slow (12 minutes in run `20261203-1618`).
+
+The price is that the commit must be on GitHub before the job runs.
+`generate.py` warns when HEAD is on no remote branch it knows of, and when
+`pipeline/gpu_metrics` has uncommitted changes, since the job would then run
+the committed code, not those. If the fetch fails, the log says so, the job
+has no GPU metrics, and the benchmark runs as normal. The repository is the
+remote that holds HEAD, origin first, unless `gpu_metrics.repo` in the site
+profile names one. One thing to keep in mind: a run generated from a commit
+on a fork records that fork's commit, which may not exist upstream after a
+squash merge, although it stays on the fork.
+
+## Scope
+
+In scope:
+
+- MoE benchmarks on EIDF: vLLM and SGLang, on A100, H100 and H200, with one
+  or more GPUs;
+- energy and context metrics per stage, from NVML, and host CPU load and
+  memory (for the whole node);
+- the summary, its checks (`pipeline/dev/gpu_metrics_smoke/check.py`) and
+  the job wiring.
+
+Out of scope for this freeze, each to be picked up separately:
+
+- **Agentic jobs.** The engine runs in its own container there, so the
+  samplers need to run beside it. That's a wiring change, not a sampler
+  change.
+- **The Vast.ai pipeline.** The package can be baked into the images there,
+  and the stages wired into `run_benchmarks.sh`.
+- **CPU energy (RAPL).** Taken out of the host backend: RAPL is hidden from
+  unprivileged pods, and on a shared node would also count other jobs. Coming
+  back to it would need privileged pods and a way to separate this job's
+  CPU energy from its neighbours'.
+- **Feeding the measured energy into MoE-CAP's and AgentCAP's reports** in
+  place of their TDP estimates.
+- **Energy per token.** It needs the token counts from MoE-CAP's
+  `metrics.json`, so it belongs in a step after the run that reads both
+  files, not in the summary.
+- **AMD.** The `amdsmi` backend is a stub until there is AMD hardware to
+  test on.
+
+## Questions left open by the smoke tests, and what was decided
+
+| Question | Decision |
+|---|---|
+| Field names in the summary | Kept as they are (`static`, `dynamic`, `held`, `active`, `energy_j`, `power_w`, device keys like `nvml0`), and written down as v1. |
+| Waiting inside the benchmark stage (about 11 s before the first request) | No change. That time counts as static and held energy, so active energy measures the work alone. |
+| Loaded-baseline drift (120 W, then 125 W, in one ready stage) | Documented as a known limit (about 4% on active energy). The repeat test measures it. |
+| GPM PCIe transmit 25 to 35% below the byte counter | Cause unknown, and documented. Use the byte counters for PCIe totals. The multi-GPU test looks at it again with NVLink traffic. |
+| Process names empty in the pod | Expected, since NVML reports host PIDs. Documented; PIDs and memory are right. |
+| `timings.json` empty when apt cannot install `jq` | `check.py` now warns. This is a pipeline problem, not a metrics one, and is reported to whoever maintains the job template: `jq` installed by apt at run time is fragile. |
+| The 12-minute setup caused by an apt mirror timing out | Nothing to change in metrics, which measured it correctly (53 kJ at idle power). Worth raising with the same maintainers: a job holds its GPUs while it installs packages. |
+| RAPL CPU energy | Taken out of the host backend, along with its checks and `rapl-check.yaml`, to come back to later if wanted (see scope). |
+| The stale `pipeline/energy` line in CLAUDE.md | Replaced with a description of GPU metrics. |
+| The timeline page (power, memory, activity and PCIe against the stages) | Its generator is in the session scratchpad. Bring it into `pipeline/dev/` if it proves useful when reviewing these runs. |
+
+## Before starting
+
+1. Commit and push the freeze, then pull it on the EIDF login node.
+2. Run `python3 -m unittest tests.test_gpu_metrics tests.test_gpu_metrics_runlevel`
+   and, with the virtualenv on the path, `python3 -m unittest tests.test_gpu_metrics_job`.
+3. Generate a job. `generate.py` must print no `WARNING (gpu_metrics)` line,
+   and the YAML's `GM_SOURCE` must name the pushed commit.
+4. Rerun the H100 smoke test (`experiments/gpu-metrics-smoke-eidf.csv`,
+   second row) and check that `gpu_metrics.log` shows the fetch and the
+   samplers starting. This is the first run that fetches the package, not
+   unpacks it.
+
+## The tests
+
+Run each job, then:
+
+```bash
+python3 pipeline/dev/gpu_metrics_smoke/check.py <run directory>
+```
+
+Every run must have no FAIL lines. The one warning to expect is about
+`timings.json`, if apt failed to install `jq`. Each test below adds
+what it must show.
+
+### T1. Each engine on each GPU type
+
+`experiments/gpu-metrics-int-coverage.csv`: vLLM and SGLang, gpt-oss-20b,
+GSM8K with 20 samples, one GPU each on A100, H100 and H200.
+
+- All six runs pass `check.py`.
+- GPM is reported on H100 and H200, and is unsupported on A100.
+- `nvidia-ml-py` is found in each image or installs (`gpu_metrics.log`).
+- Idle power is between 50 and 100 W, and the loaded baseline is above it.
+- The benchmark's active energy is positive and below the benchmark stage's
+  energy.
+
+### T2. More than one GPU
+
+`experiments/gpu-metrics-int-multigpu.csv`: gpt-oss-120b with tensor
+parallelism over 2 H100s, GSM8K with 64 samples, on vLLM and SGLang.
+
+- The summary has `nvml0` and `nvml1`, and the backend's totals list both.
+  Each total equals the sum of the two devices.
+- NVLink counters and GPM NVLink rates are above zero in the benchmark, since
+  tensor parallelism exchanges activations between the GPUs.
+- Both GPUs show activity, and their active energies are of the same order.
+- Coverage is at least 95% on both GPUs, and the read time per device is
+  under 20 ms.
+- Compare GPM's PCIe transmit rate with the byte counter again.
+
+### T3. Long runs
+
+`experiments/gpu-metrics-int-long.csv`: LongBench v1 with 256 samples on SGLang
+on an H100, and Arena-Hard with 256 samples on vLLM on an A100. Arena-Hard
+needs `OPENROUTER_API_KEY` for its judge.
+
+- No missed ticks and no gaps over the whole run.
+- The PCIe counters' wraps are undone, with no `may_have_missed_wraps`.
+- The size of `gpu_metrics.csv.gz` is recorded. The smoke runs wrote 3 to 4 KB
+  a minute for one GPU, mostly while idle; a busy GPU changes more values
+  per row, so expect more.
+- The benchmark's active energy is a far larger share of the stage than in
+  the 20-sample runs.
+
+### T4. Repeatability
+
+`experiments/gpu-metrics-int-repeat.csv`: one SGLang, gpt-oss-20b row on an
+H100. Submit the same YAML three times: `generateName` makes each submission
+a new job, and different nodes are likely.
+
+- The benchmark's active energy varies by at most 5% across the three runs.
+- Record the idle and loaded baselines, and any step in power during each
+  ready stage, to see how much they vary between GPUs and between runs.
+
+### T5. Failure paths
+
+Each of these is a generated job edited by hand, or an action taken while a
+job runs. In every case the job must reach its end and publish its results
+as usual.
+
+| Case | How | Expected |
+|---|---|---|
+| Server never starts | Give the server command a model path that does not exist | The summary has `setup`, `idle` and `load` only. `check.py` fails on the missing stages, which is expected here. No sampler is still running at the end. |
+| Client fails | Replace the client command with `false` | All six stages are present, with a short benchmark stage. |
+| A sampler is killed | `kubectl exec <pod> -- pkill -9 -f "gpu_metrics --out"` during the benchmark | The summary is still written, says that sampler did not finish, and covers the stages up to the kill. |
+| Fetch fails | Generate with `gpu_metrics.repo` set to a repository that does not exist | `generate.py` succeeds. The log says the fetch failed. There are no GPU metrics files, and the benchmark runs as normal. |
+| Metrics off | Generate with `gpu_metrics.enabled: false` | No GPU metrics files, and the job behaves as before GPU metrics existed. |
+
+## Recording results
+
+Record one row per run:
+
+| Test | Run directory | GPU, node | check.py result | Idle W | Loaded W | Benchmark kJ | Active kJ | Notes |
+|---|---|---|---|---|---|---|---|---|
+
+## Exit criteria
+
+- T1 to T4 pass, as above.
+- Every case in T5 behaves as expected.
+- No change to `pipeline/gpu_metrics/` is still waiting for its tests to be
+  rerun.
+
+GPU metrics can then be used for MoE experiments on EIDF.

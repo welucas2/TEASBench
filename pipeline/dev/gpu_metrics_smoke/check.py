@@ -58,10 +58,7 @@ def check_sampler(run, name, expect_backend):
     if meta.get("error"):
         report("WARN", f"{name} sampler error", meta["error"])
     if meta.get("unsupported"):
-        # The host backend's device 0 never has energy (RAPL zones do), so
-        # that is not worth listing.
-        names = sorted({n for d, errs in meta["unsupported"].items() for n in errs
-                        if not (expect_backend == "host" and d == "0" and n == "energy_mj")})
+        names = sorted({n for d, errs in meta["unsupported"].items() for n in errs})
         if names:
             report("PASS", f"{name}: unsupported metrics recorded", ", ".join(names))
     info = meta.get("backend_info") or {}
@@ -90,24 +87,7 @@ def main(target):
         else:
             report("FAIL", "gpu_metrics.log", "missing: the setup step did not run")
         gpu_meta = check_sampler(run, "gpu_metrics", GPU_BACKEND)
-        host = check_sampler(run, "host_metrics", "host")
-        if host is not None and host.get("status") == "stopped":
-            rapl = [d for d in host.get("supported", {}).items() if "energy_mj" in d[1]]
-            info = host.get("backend_info") or {}
-            zones, powercap = info.get("rapl_zones"), info.get("powercap")
-            if rapl:
-                report("PASS", "host RAPL energy", f"{len(rapl)} zone(s) readable")
-            elif zones:
-                report("WARN", "host RAPL energy",
-                       f"{zones} zone(s) present but unreadable as uid {info.get('uid')} "
-                       "(energy_uj is usually root-only)")
-            elif zones == 0:
-                report("WARN", "host RAPL energy",
-                       "no RAPL zones in /sys/class/powercap"
-                       + (f" ({powercap})" if powercap is not None else "")
-                       + ": hidden from unprivileged containers, or no RAPL on this host")
-            else:
-                report("WARN", "host RAPL energy", "none readable (no diagnostics in this run)")
+        check_sampler(run, "host_metrics", "host")
 
     if summary is None:
         report("FAIL", "gpu_summary.json", "missing or unreadable: no summary was written")
@@ -204,9 +184,11 @@ def main(target):
                f"changed: {health['changes']}" if health.get("changes") else
                f"unchanged {health.get('start')}")
 
-    host_tot = ((bench or {}).get("totals") or {}).get("host")
-    if host_tot:
-        report("PASS", "benchmark: host CPU energy", f"{host_tot['energy_j']:.0f} J, {host_tot['power_w']:.0f} W")
+    host = ((bench or {}).get("devices") or {}).get("host0", {}).get("metrics", {})
+    if "mean" in host.get("cpu_util_pct", {}):
+        report("PASS", "benchmark: host CPU load and memory (whole node)",
+               f"CPU {host['cpu_util_pct']['mean']:.0f}%, memory "
+               f"{host.get('host_mem_used_bytes', {}).get('mean', 0) / 1e9:.0f} GB")
 
     timings = load_json(run / "timings.json") if target.is_dir() else None
     if bench and timings is None and target.is_dir():
@@ -222,6 +204,11 @@ def main(target):
         diff = bench["duration_s"] - float(timings["client"])
         report("PASS" if abs(diff) <= 3 else "WARN", "benchmark stage against timings.json client",
                f"{bench['duration_s']:.0f} s against {timings['client']} s")
+    elif bench and target.is_dir():
+        # The job writes timings.json with jq, installed by apt at run time.
+        report("WARN", "benchmark stage against timings.json client",
+               "timings.json is missing, empty or has no client time, so the benchmark "
+               "stage could not be checked against it (did jq fail to install?)")
 
     for w in summary.get("warnings", []):
         report("WARN", "summary warning", w)

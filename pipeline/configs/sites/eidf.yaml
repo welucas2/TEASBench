@@ -72,8 +72,12 @@ gpu_products:
 # ready_seconds is a pause with the server loaded and waiting, just before
 # the benchmark, whose power splits the benchmark's dynamic energy into held
 # (the cost of keeping the model loaded) and active (the work); 0 skips it.
-# host: also sample the host's CPU load, memory and, where readable, RAPL
-# CPU energy. A site without this section does not sample.
+# host: also sample the host's CPU load and memory (the whole node; no CPU
+# energy). A site without this section does not sample.
+# Jobs fetch pipeline/gpu_metrics from GitHub at the commit they were
+# generated from, so that commit must be pushed. repo (optional, e.g.
+# https://github.com/TEAS-project/TEASBench) says which repository; by
+# default it is the remote that holds the commit, origin first.
 gpu_metrics:
   enabled: true
   interval_s: 1

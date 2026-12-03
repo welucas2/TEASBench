@@ -56,7 +56,7 @@ checks:
 |---|---|
 | `gpu_metrics.log` | no "could not", "failed" or tracebacks |
 | GPU sampler | NVML, status stopped, few missed ticks, no gaps; driver and nvidia-ml-py versions listed |
-| host sampler | stopped; RAPL energy readable or not (either is informative: it tells us whether pods can see CPU energy) |
+| host sampler | stopped, with CPU load and memory for the whole node |
 | stages | setup, idle, load, ready, benchmark, shutdown, each with GPU energy and coverage of at least 95% (ready is a warning if missing, for runs from before it was added) |
 | energy split | the benchmark's GPU energy as static + held + active, with active above zero |
 | energy bounds | within a few percent for stages of 20 s or more |
@@ -73,17 +73,11 @@ Also worth comparing by hand: the benchmark's own `metrics.json` against a
 run of the same row from before this change, to see that sampling did not
 slow it down.
 
-## Host CPU energy (RAPL)
+## Host CPU energy
 
-The first A100 run found no RAPL zones in its pod (`rapl_zones: 0`): the
-zones were not there to read at all, which is how container runtimes hide
-`/sys/devices/virtual/powercap` from unprivileged containers. Root alone would
-not help; a privileged container should. `rapl-check.yaml` is a one-minute pod
-that shows what a pod on a given queue can see: edit its queue line, run it
-with and without `privileged: true`, and read its log. Runs from now on also
-record what `/sys/class/powercap` held (`host_metrics.meta.json`,
-`backend_info.powercap`), and `check.py` reports it.
-
-RAPL measures whole CPU packages, so on a node shared with other jobs it
-counts their CPU energy too.
+The smoke runs found no RAPL zones in their pods: container runtimes hide
+`/sys/devices/virtual/powercap` from unprivileged containers, and only a
+privileged pod could read it. RAPL was therefore taken out of the host
+backend, which now samples CPU load and memory only. RAPL would also count
+the CPU energy of every other job on a shared node.
 

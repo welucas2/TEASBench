@@ -1,8 +1,7 @@
 #!/bin/python3
 
-import base64
-import io
-import tarfile
+import functools
+import sys
 import yaml
 import os
 import re
@@ -580,32 +579,68 @@ class Template:
 
 # -- GPU metrics (pipeline/gpu_metrics) in the MoE job ---------------------------
 
-GPU_METRICS_DIR = Path(__file__).resolve().parent / "gpu_metrics"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GPU_METRICS_PATH = "pipeline/gpu_metrics"
 
 
-def gpu_metrics_bundle() -> str:
-    """base64 of a .tar.gz of the gpu_metrics package, built deterministically
-    (sorted, zero mtimes and owners) so a given checkout always generates the
-    same YAML. The job runs exactly the code that generated it."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
-        for path in sorted(GPU_METRICS_DIR.rglob("*.py")):
-            if "__pycache__" in path.parts:
-                continue
-            info = tar.gettarinfo(str(path), arcname=str(path.relative_to(GPU_METRICS_DIR.parent)))
-            info.mtime = 0
-            info.uid = info.gid = 0
-            info.uname = info.gname = ""
-            with open(path, "rb") as f:
-                tar.addfile(info, f)
-    # gzip stores a timestamp too; zero it for a reproducible bundle.
-    data = bytearray(buf.getvalue())
-    data[4:8] = b"\0\0\0\0"
-    return base64.b64encode(bytes(data)).decode()
+def github_repo(url: str):
+    """(owner, repo) of a GitHub remote URL (https or ssh), or None."""
+    m = re.match(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                 r"([^/]+)/([^/]+?)(?:\.git)?/?$", url.strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _git(*args) -> str:
+    return subprocess.run(["git", *args], cwd=REPO_ROOT, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@functools.lru_cache(maxsize=None)
+def gpu_metrics_source(repo: str = ""):
+    """Where the job fetches gpu_metrics from: (tarball URL or None, commit,
+    warnings). The commit is this checkout's HEAD, so the job runs the code
+    of the commit it was generated from, and the run records which.
+
+    The repository is `repo` if the site profile names one, otherwise the
+    first remote (origin preferred) with a branch that contains HEAD. A job
+    can only fetch what has been pushed, so warnings say when HEAD is on no
+    remote branch, or when the local gpu_metrics differs from HEAD (the job
+    would run HEAD's, not the local copy)."""
+    warnings = []
+    try:
+        commit = _git("rev-parse", "HEAD")
+    except (OSError, subprocess.CalledProcessError) as e:
+        return None, "", [f"not a git checkout ({e}), so jobs cannot fetch it: no GPU metrics"]
+    try:
+        if _git("status", "--porcelain", "--", GPU_METRICS_PATH):
+            warnings.append(f"{GPU_METRICS_PATH} has uncommitted changes; jobs fetch the "
+                            f"committed version at {commit[:12]}, not these")
+        holding = _git("branch", "-r", "--contains", "HEAD", "--format=%(refname:short)").split()
+    except subprocess.CalledProcessError:
+        holding = []
+    remotes = sorted({b.split("/", 1)[0] for b in holding}, key=lambda r: (r != "origin", r))
+    if not remotes:
+        warnings.append(f"HEAD ({commit[:12]}) is on no remote branch: push it, or jobs "
+                        "will not be able to fetch gpu_metrics and will run without metrics")
+    if not repo:
+        try:
+            repo = _git("remote", "get-url", (remotes or ["origin"])[0])
+        except subprocess.CalledProcessError:
+            repo = ""
+    gh = github_repo(repo)
+    if gh is None:
+        return None, commit, warnings + [f"{repo or 'no remote'} is not a GitHub repository; "
+                                         "jobs fetch gpu_metrics from GitHub, so no GPU metrics"]
+    return f"https://github.com/{gh[0]}/{gh[1]}/archive/{commit}.tar.gz", commit, warnings
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_once(text: str) -> None:
+    print(f"WARNING (gpu_metrics): {text}", file=sys.stderr)
 
 
 def gpu_metrics_setup(site: dict) -> str:
-    """Bash for the start of the MoE job: unpack gpu_metrics, start the samplers
+    """Bash for the start of the MoE job: fetch gpu_metrics, start the samplers
     and define the functions the template calls at each stage boundary:
 
         gm_mark NAME   the stage NAME begins (setup, load, benchmark, shutdown)
@@ -614,29 +649,28 @@ def gpu_metrics_setup(site: dict) -> str:
                        waiting, just before the benchmark
         gm_finish      end the last stage, stop the samplers, write gpu_summary.json
 
-    With GPU metrics off for the site, the functions do nothing. Nothing here
-    can fail the job: every failure is logged to $RUN_DIR/gpu_metrics.log."""
+    The package is fetched from GitHub at the commit the job was generated
+    from (gpu_metrics_source), not embedded, so the YAML stays readable. With
+    GPU metrics off for the site, or if the fetch fails, the functions do
+    nothing. Nothing here can fail the job: every failure is logged to
+    $RUN_DIR/gpu_metrics.log."""
+    noops = ["gm_mark() { :; }", "gm_idle() { :; }", "gm_ready() { :; }", "gm_finish() { :; }"]
     cfg = site.get("gpu_metrics") or {}
     if not cfg.get("enabled"):
-        return ("# GPU metrics are off for this site (configs/sites/*.yaml gpu_metrics).\n"
-                "gm_mark() { :; }\n"
-                "gm_idle() { :; }\n"
-                "gm_ready() { :; }\n"
-                "gm_finish() { :; }")
+        return "\n".join(["# GPU metrics are off for this site (configs/sites/*.yaml gpu_metrics)."]
+                         + noops)
+    url, commit, warnings = gpu_metrics_source(str(cfg.get("repo") or ""))
+    for w in warnings:
+        _warn_once(w)
+    if url is None:
+        return "\n".join([f"# No GPU metrics: {warnings[-1]}"] + noops)
     interval = float(cfg.get("interval_s", 1))
     idle = int(cfg.get("idle_seconds", 30))
     ready = int(cfg.get("ready_seconds", 30))
     host = bool(cfg.get("host", True))
     samples = ['--samples "$RUN_DIR/gpu_metrics.csv.gz"']
-    lines = [
-        "# GPU metrics (pipeline/gpu_metrics): sampled through the job, summarised per",
-        "# stage at the end. None of this can fail the job.",
-        "GM_DIR=/dev/shm/gpu_metrics",
-        "GM_LOG=$RUN_DIR/gpu_metrics.log",
-        "GM_STAGES=$RUN_DIR/gpu_stages.jsonl",
-        "mkdir -p $GM_DIR",
-        f"echo {gpu_metrics_bundle()} | base64 -d | tar -xz -C $GM_DIR >> $GM_LOG 2>&1 \\",
-        '    || echo "[gpu_metrics] could not unpack the sampler" >> $GM_LOG',
+    run = f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics'
+    body = [
         "# nvidia-ml-py goes in a directory of its own, so the server's packages are untouched.",
         'python3 -c "import pynvml" 2> /dev/null \\',
         "    || python3 -m pip install -q --target $GM_DIR/deps nvidia-ml-py >> $GM_LOG 2>&1 \\",
@@ -644,19 +678,19 @@ def gpu_metrics_setup(site: dict) -> str:
         'gm_py() { PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 "$@"; }',
         "# Started directly, not through gm_py, so $! is the sampler itself and",
         "# gm_finish's kill reaches it.",
-        f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics --out "$RUN_DIR/gpu_metrics.csv.gz" --interval {interval} >> $GM_LOG 2>&1 &',
+        f'{run} --out "$RUN_DIR/gpu_metrics.csv.gz" \\',
+        f'    --interval {interval} >> $GM_LOG 2>&1 &',
         "GM_PIDS=$!",
     ]
     if host:
         samples.append('--samples "$RUN_DIR/host_metrics.csv.gz"')
-        lines += [
-            f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics --backend host --out "$RUN_DIR/host_metrics.csv.gz" --interval {interval} >> $GM_LOG 2>&1 &',
-            'GM_PIDS="$GM_PIDS $!"',
-        ]
+        body += [f'{run} --backend host --out "$RUN_DIR/host_metrics.csv.gz" \\',
+                 f'    --interval {interval} >> $GM_LOG 2>&1 &',
+                 'GM_PIDS="$GM_PIDS $!"']
     baseline = "--baseline idle " if idle > 0 else ""
     if idle > 0 and ready > 0:
         baseline += "--loaded-baseline ready "
-    lines += [
+    body += [
         'gm_mark() { gm_py -m gpu_metrics.stages --file "$GM_STAGES" "$@" >> $GM_LOG 2>&1 || true; }',
         (f"gm_idle() {{ gm_mark idle; sleep {idle}; }}" if idle > 0 else "gm_idle() { :; }"),
         (f"gm_ready() {{ gm_mark ready; sleep {ready}; }}" if ready > 0 else "gm_ready() { :; }"),
@@ -664,7 +698,8 @@ def gpu_metrics_setup(site: dict) -> str:
         "    gm_mark --end",
         "    kill $GM_PIDS 2> /dev/null || true",
         "    wait $GM_PIDS 2> /dev/null || true",
-        f"    gm_py -m gpu_metrics.summary {' '.join(samples)} --stages \"$GM_STAGES\" {baseline}\\",
+        f"    gm_py -m gpu_metrics.summary {' '.join(samples)} \\",
+        f"        --stages \"$GM_STAGES\" {baseline}\\",
         '        --out "$RUN_DIR/gpu_summary.json" >> $GM_LOG 2>&1 \\',
         '        || echo "[gpu_metrics] no summary; see gpu_metrics.log"',
         "}",
@@ -676,5 +711,23 @@ def gpu_metrics_setup(site: dict) -> str:
         "    sleep 0.2",
         "done",
         "gm_mark setup",
+    ]
+    lines = [
+        "# GPU metrics (pipeline/gpu_metrics): sampled through the job, summarised per",
+        "# stage at the end. None of this can fail the job.",
+        "GM_DIR=/dev/shm/gpu_metrics",
+        "GM_LOG=$RUN_DIR/gpu_metrics.log",
+        "GM_STAGES=$RUN_DIR/gpu_stages.jsonl",
+        "# The sampler and summary, from the TEASBench commit this job was generated from.",
+        f"GM_SOURCE={url}",
+        "mkdir -p $GM_DIR/src",
+        'echo "[gpu_metrics] fetching $GM_SOURCE" >> $GM_LOG',
+        'if curl -fsSL --retry 3 --max-time 120 "$GM_SOURCE" | tar -xz -C $GM_DIR/src >> $GM_LOG 2>&1 \\',
+        "        && mv $GM_DIR/src/*/pipeline/gpu_metrics $GM_DIR/ >> $GM_LOG 2>&1; then",
+        *["    " + l if l else l for l in body],
+        "else",
+        '    echo "[gpu_metrics] could not fetch the sampler; no GPU metrics for this run" >> $GM_LOG',
+        *["    " + l for l in noops],
+        "fi",
     ]
     return "\n".join(lines)
