@@ -22,7 +22,8 @@ sys.path.insert(0, str(PIPELINE_DIR))
 
 import template  # noqa: E402
 
-ON = {"gpu_metrics": {"enabled": True, "interval_s": 1, "idle_seconds": 30, "host": True}}
+ON = {"gpu_metrics": {"enabled": True, "interval_s": 1, "idle_seconds": 30,
+                      "ready_seconds": 30, "host": True}}
 
 
 def generated_scripts(tmp):
@@ -57,21 +58,24 @@ class GpuMetricsSetupTest(unittest.TestCase):
 
     def test_off_means_the_stage_functions_do_nothing(self):
         """Expected: with GPU metrics off (or no section) for the site, the job
-        still defines gm_mark, gm_idle and gm_finish, as no-ops, and starts
+        still defines gm_mark, gm_idle, gm_ready and gm_finish, as no-ops, and starts
         no sampler.
 
         Check: the setup for a site without the section."""
         script = template.gpu_metrics_setup({})
-        for fn in ("gm_mark() { :; }", "gm_idle() { :; }", "gm_finish() { :; }"):
+        for fn in ("gm_mark() { :; }", "gm_idle() { :; }", "gm_ready() { :; }",
+                   "gm_finish() { :; }"):
             self.assertIn(fn, script)
         self.assertNotIn("python3 -m gpu_metrics", script)
 
     def test_settings_choose_interval_idle_and_host(self):
         """Expected: the site's interval is passed to the samplers; with the
         host off there is no host sampler; with no idle time there is no
-        idle stage and no baseline.
+        idle stage and no baseline (nor a loaded one, which needs it); with
+        no ready time there is no ready stage and no loaded baseline.
 
-        Check: the setup with host off and idle_seconds 0."""
+        Check: the setup with host off and idle_seconds 0; with ready_seconds
+        0; and with everything on."""
         script = template.gpu_metrics_setup(
             {"gpu_metrics": {"enabled": True, "interval_s": 2, "idle_seconds": 0, "host": False}})
         self.assertIn("--interval 2.0", script)
@@ -81,7 +85,13 @@ class GpuMetricsSetupTest(unittest.TestCase):
         full = template.gpu_metrics_setup(ON)
         self.assertIn("--backend host", full)
         self.assertIn("gm_idle() { gm_mark idle; sleep 30; }", full)
-        self.assertIn("--baseline idle", full)
+        self.assertIn("gm_ready() { gm_mark ready; sleep 30; }", full)
+        self.assertIn("--baseline idle --loaded-baseline ready", full)
+        no_ready = template.gpu_metrics_setup(
+            {"gpu_metrics": {**ON["gpu_metrics"], "ready_seconds": 0}})
+        self.assertIn("gm_ready() { :; }", no_ready)
+        self.assertIn("--baseline idle", no_ready)
+        self.assertNotIn("--loaded-baseline", no_ready)
 
 
 class GpuMetricsJobTest(unittest.TestCase):
@@ -97,8 +107,8 @@ class GpuMetricsJobTest(unittest.TestCase):
 
     def test_stages_are_marked_in_order_around_the_benchmark(self):
         """Expected: every MoE job starts the samplers right after its log is
-        set up, then marks setup, idle, load (server starting), benchmark
-        (client running) and shutdown, and finishes, stopping the samplers
+        set up, then marks setup, idle, load (server starting), ready (server
+        up and waiting), benchmark (client running) and shutdown, and finishes, stopping the samplers
         and summarising, after the server stops and before the results are
         gathered, whether or not the server came up.
 
@@ -107,7 +117,8 @@ class GpuMetricsJobTest(unittest.TestCase):
         for name, script in self.scripts.items():
             order = [script.index(s) for s in (
                 "exec &> $RUN_DIR/stdout_stderr.log", "GM_DIR=", "gm_mark setup", "gm_idle\n",
-                "gm_mark load", "gm_mark benchmark", "gm_mark shutdown", "kill $SERVER_PID",
+                "gm_mark load", "Server is ready!", "gm_ready\n", "gm_mark benchmark",
+                "gm_mark shutdown", "kill $SERVER_PID",
                 "\ngm_finish\n", "# Saving results #")]
             self.assertEqual(order, sorted(order), name)
             finish = script.index("\ngm_finish\n")
@@ -128,7 +139,7 @@ class GpuMetricsJobTest(unittest.TestCase):
         is a warning, and the job script carries on to its end.
 
         Check: run the setup and stage steps of a generated job with the mock
-        backend in place of NVML and a 2 s idle stage."""
+        backend in place of NVML and 2 s idle and ready stages."""
         script = next(iter(self.scripts.values()))
         lines = script.splitlines()
         start = next(i for i, l in enumerate(lines) if l.startswith("GM_DIR="))
@@ -140,17 +151,19 @@ class GpuMetricsJobTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "run"
             body = (f"set -u\nRUN_DIR={run_dir}\nmkdir -p $RUN_DIR\n{setup}\n"
-                    "gm_idle\ngm_mark load; sleep 1\ngm_mark benchmark; sleep 1.5\n"
+                    "gm_idle\ngm_mark load; sleep 1\ngm_ready\ngm_mark benchmark; sleep 1.5\n"
                     "gm_mark shutdown; sleep 0.5\ngm_finish\necho reached-the-end\n")
             result = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("reached-the-end", result.stdout)
             summary = json.loads((run_dir / "gpu_summary.json").read_text())
             self.assertEqual([s["name"] for s in summary["stages"]],
-                             ["setup", "idle", "load", "benchmark", "shutdown"])
+                             ["setup", "idle", "load", "ready", "benchmark", "shutdown"])
             for stage in summary["stages"]:
                 self.assertIn("mock", stage["totals"], stage["name"])
-            self.assertIn("dynamic_energy_j", summary["stages"][3]["totals"]["mock"])
+            bench = summary["stages"][4]["totals"]["mock"]
+            self.assertAlmostEqual(bench["static_energy_j"] + bench["held_energy_j"]
+                                   + bench["active_energy_j"], bench["energy_j"], places=6)
             if sys.platform != "linux":
                 self.assertTrue(any("host_metrics" in w for w in summary["warnings"]))
 

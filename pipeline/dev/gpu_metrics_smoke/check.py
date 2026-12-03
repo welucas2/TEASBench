@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 
 STAGES = ["setup", "idle", "load", "benchmark", "shutdown"]
+# Runs from before the ready stage was added do not have it.
+OPTIONAL_STAGES = ["ready"]
 results = []
 
 
@@ -114,17 +116,19 @@ def main(target):
 
     stages = {s["name"]: s for s in summary.get("stages", [])}
     missing = [s for s in STAGES if s not in stages]
+    order = [s["name"] for s in summary.get("stages", []) if s["name"] in STAGES + OPTIONAL_STAGES]
     report("FAIL" if missing else "PASS", "stages",
            f"missing {missing}" if missing else
-           ", ".join(f"{n} {stages[n]['duration_s']:.0f} s" for n in STAGES))
+           ", ".join(f"{n} {stages[n]['duration_s']:.0f} s" for n in order))
+    if "ready" not in stages:
+        report("WARN", "ready stage", "none, so no held and active energy (a run from before "
+               "it was added, ready_seconds 0, or the server never came up)")
 
     gpus = sorted(k for k, d in summary.get("devices", {}).items() if d.get("backend") == GPU_BACKEND)
     if not gpus:
         report("FAIL", "GPU devices", "none in the summary")
-    for name in STAGES:
+    for name in order:
         s = stages.get(name)
-        if not s:
-            continue
         tot = (s.get("totals") or {}).get(GPU_BACKEND)
         low_cov = {k: round(d["coverage"], 2) for k, d in s["devices"].items() if d.get("coverage", 1) < 0.95}
         if tot is None:
@@ -138,6 +142,12 @@ def main(target):
         # Over 20 s or more the counter's ~100 ms steps should bound energy tightly.
         loose = s["duration_s"] >= 20 and width / 2 > 0.05
         report("WARN" if low_cov or loose else "PASS", f"{name}: GPU energy", detail)
+        if name == "benchmark" and "active_energy_j" in tot:
+            # Held: keeping the model loaded. Active: the work. A negative
+            # active energy means the loaded baseline was above the benchmark.
+            report("PASS" if tot["active_energy_j"] > 0 else "WARN", "benchmark: GPU energy split",
+                   f"static {tot['static_energy_j']:.0f} J + held {tot['held_energy_j']:.0f} J "
+                   f"+ active {tot['active_energy_j']:.0f} J")
 
     idle, bench = stages.get("idle"), stages.get("benchmark")
     for g in gpus:

@@ -109,6 +109,7 @@ spec:
 
 
                 # Start client
+                gm_ready
                 gm_mark benchmark
                 client_start_time=$(date +%s)
                 @client_run_command@ &> $RUN_DIR/client.log

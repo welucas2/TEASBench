@@ -1,7 +1,7 @@
 """Summarise a run's GPU (and host) metrics over its stages.
 
     python3 -m gpu_metrics.summary --samples gpu_metrics.csv.gz [--samples host.csv.gz] \\
-        --stages stages.jsonl [--baseline idle] --out summary.json
+        --stages stages.jsonl [--baseline idle [--loaded-baseline ready]] --out summary.json
 
 For every stage (gpu_metrics.stages) and every device in the samples:
 
@@ -27,7 +27,14 @@ Totals per backend add the energy of every device that counts toward it (GPUs;
 for the host, CPU packages and memory, not zones nested inside them). With
 --baseline STAGE, each device's mean power in that stage (say, idle before the
 server starts) splits every stage's energy into static (that power for the
-stage's duration) and dynamic (the rest).
+stage's duration) and dynamic (the rest). With --loaded-baseline STAGE too,
+each device's mean power in that stage (say, the server loaded and waiting
+before the benchmark) splits the dynamic energy of that stage and every later
+one further: held (the loaded server's power above the baseline, for the
+stage's duration) and active (the rest, the energy of the work itself), so
+static + held + active = energy. Holding a model costs power with no work done
+(on an H100, about 130 W loaded and waiting against 77 W with nothing on it),
+and without this split that cost reads as dynamic energy.
 
 Each device's configuration, health counters at the start and end of
 sampling, and the processes seen using it are copied from the sampler's
@@ -292,7 +299,8 @@ def summarise_device(dev: Device, start: float, end: float) -> dict:
     return out
 
 
-def summarise(samples_paths: Sequence, stages_path, baseline: Optional[str] = None) -> dict:
+def summarise(samples_paths: Sequence, stages_path, baseline: Optional[str] = None,
+              loaded_baseline: Optional[str] = None) -> dict:
     devices, files, warnings = load_devices(samples_paths)
     if not devices:
         raise ValueError("no device readings in the samples")
@@ -349,6 +357,32 @@ def summarise(samples_paths: Sequence, stages_path, baseline: Optional[str] = No
                 tot["static_energy_j"] = static
                 tot["dynamic_energy_j"] = tot["energy_j"] - static
 
+    if loaded_baseline is not None:
+        loaded_stage = [s for s in stage_out if s["name"] == loaded_baseline]
+        if baseline is None:
+            raise ValueError("a loaded baseline needs a baseline too")
+        if not loaded_stage:
+            # Not fatal: the stage is only marked once the server is up.
+            warnings.append(f"no stage named {loaded_baseline!r} for the loaded baseline, "
+                            "so no held and active energy")
+        else:
+            loaded = {k: d["power_w"] for k, d in loaded_stage[0]["devices"].items()
+                      if "power_w" in d}
+            for s in stage_out:
+                if s["start"] < loaded_stage[0]["start"]:
+                    continue  # before the server was loaded and waiting
+                for key, d in s["devices"].items():
+                    if key in loaded and key in idle and "energy_j" in d:
+                        d["held_energy_j"] = (loaded[key] - idle[key]) * s["duration_s"]
+                        d["active_energy_j"] = d["energy_j"] - loaded[key] * s["duration_s"]
+                for backend, tot in s["totals"].items():
+                    keys = [k for k in tot["devices"] if k in loaded and k in idle]
+                    if len(keys) != len(tot["devices"]):
+                        continue
+                    tot["held_energy_j"] = sum(loaded[k] - idle[k] for k in keys) * s["duration_s"]
+                    tot["active_energy_j"] = (tot["energy_j"]
+                                              - sum(loaded[k] for k in keys) * s["duration_s"])
+
     device_out = {}
     for key, dev in sorted(devices.items()):
         device_out[key] = {"backend": dev.backend, "description": dev.description,
@@ -364,7 +398,7 @@ def summarise(samples_paths: Sequence, stages_path, baseline: Optional[str] = No
                             "when sampling began")
 
     return {"schema": SCHEMA, "inputs": {"samples": files, "stages": str(stages_path)},
-            "baseline": baseline, "stages": stage_out, "devices": device_out,
+            "baseline": baseline, "loaded_baseline": loaded_baseline, "stages": stage_out, "devices": device_out,
             "warnings": warnings}
 
 
@@ -375,16 +409,22 @@ def main(argv=None) -> int:
                         help="samples file (repeat for several samplers)")
     parser.add_argument("--stages", required=True, help="marks file from gpu_metrics.stages")
     parser.add_argument("--baseline", help="stage whose mean power is each device's static power")
+    parser.add_argument("--loaded-baseline",
+                        help="stage whose mean power is each device's power with the server "
+                             "loaded and waiting; splits later stages' dynamic energy into "
+                             "held and active (needs --baseline)")
     parser.add_argument("--out", required=True, help="summary.json to write")
     args = parser.parse_args(argv)
     try:
-        result = summarise(args.samples, args.stages, args.baseline)
+        result = summarise(args.samples, args.stages, args.baseline, args.loaded_baseline)
         Path(args.out).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     except Exception as e:
         print(f"[gpu_metrics.summary] {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     for s in result["stages"]:
-        parts = [f"{b} {t['energy_j']:.0f} J ({t['power_w']:.0f} W)" for b, t in s["totals"].items()]
+        parts = [f"{b} {t['energy_j']:.0f} J ({t['power_w']:.0f} W"
+                 + (f", {t['active_energy_j']:.0f} J active" if "active_energy_j" in t else "")
+                 + ")" for b, t in s["totals"].items()]
         print(f"[gpu_metrics.summary] {s['name']}: {s['duration_s']:.1f} s; "
               + (", ".join(parts) or "no energy"), file=sys.stderr)
     for w in result["warnings"]:

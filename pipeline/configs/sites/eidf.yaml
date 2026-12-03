@@ -69,10 +69,14 @@ gpu_products:
 # the results repo. Sampling can never fail the job. idle_seconds is a pause,
 # with nothing running on the GPUs, whose power is the baseline that splits
 # each stage's energy into static and dynamic; 0 skips it (and the split).
+# ready_seconds is a pause with the server loaded and waiting, just before
+# the benchmark, whose power splits the benchmark's dynamic energy into held
+# (the cost of keeping the model loaded) and active (the work); 0 skips it.
 # host: also sample the host's CPU load, memory and, where readable, RAPL
 # CPU energy. A site without this section does not sample.
 gpu_metrics:
   enabled: true
   interval_s: 1
   idle_seconds: 30
+  ready_seconds: 30
   host: true

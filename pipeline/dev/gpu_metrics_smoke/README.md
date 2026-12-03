@@ -57,7 +57,8 @@ checks:
 | `gpu_metrics.log` | no "could not", "failed" or tracebacks |
 | GPU sampler | NVML, status stopped, few missed ticks, no gaps; driver and nvidia-ml-py versions listed |
 | host sampler | stopped; RAPL energy readable or not (either is informative: it tells us whether pods can see CPU energy) |
-| stages | setup, idle, load, benchmark, shutdown, each with GPU energy and coverage of at least 95% |
+| stages | setup, idle, load, ready, benchmark, shutdown, each with GPU energy and coverage of at least 95% (ready is a warning if missing, for runs from before it was added) |
+| energy split | the benchmark's GPU energy as static + held + active, with active above zero |
 | energy bounds | within a few percent for stages of 20 s or more |
 | idle power | a plausible idle draw (roughly 50 to 100 W for an A100 or H100) |
 | benchmark power | clearly above idle |

@@ -610,6 +610,8 @@ def gpu_metrics_setup(site: dict) -> str:
 
         gm_mark NAME   the stage NAME begins (setup, load, benchmark, shutdown)
         gm_idle        the idle baseline stage: a pause with the GPUs untouched
+        gm_ready       the loaded baseline stage: a pause with the server up and
+                       waiting, just before the benchmark
         gm_finish      end the last stage, stop the samplers, write gpu_summary.json
 
     With GPU metrics off for the site, the functions do nothing. Nothing here
@@ -619,9 +621,11 @@ def gpu_metrics_setup(site: dict) -> str:
         return ("# GPU metrics are off for this site (configs/sites/*.yaml gpu_metrics).\n"
                 "gm_mark() { :; }\n"
                 "gm_idle() { :; }\n"
+                "gm_ready() { :; }\n"
                 "gm_finish() { :; }")
     interval = float(cfg.get("interval_s", 1))
     idle = int(cfg.get("idle_seconds", 30))
+    ready = int(cfg.get("ready_seconds", 30))
     host = bool(cfg.get("host", True))
     samples = ['--samples "$RUN_DIR/gpu_metrics.csv.gz"']
     lines = [
@@ -650,9 +654,12 @@ def gpu_metrics_setup(site: dict) -> str:
             'GM_PIDS="$GM_PIDS $!"',
         ]
     baseline = "--baseline idle " if idle > 0 else ""
+    if idle > 0 and ready > 0:
+        baseline += "--loaded-baseline ready "
     lines += [
         'gm_mark() { gm_py -m gpu_metrics.stages --file "$GM_STAGES" "$@" >> $GM_LOG 2>&1 || true; }',
         (f"gm_idle() {{ gm_mark idle; sleep {idle}; }}" if idle > 0 else "gm_idle() { :; }"),
+        (f"gm_ready() {{ gm_mark ready; sleep {ready}; }}" if ready > 0 else "gm_ready() { :; }"),
         "gm_finish() {",
         "    gm_mark --end",
         "    kill $GM_PIDS 2> /dev/null || true",

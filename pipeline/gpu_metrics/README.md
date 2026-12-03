@@ -45,13 +45,15 @@ $M --backend host --out "$RUN_DIR/host_metrics.csv.gz" & HOST_PID=$!
 $M.stages --file "$RUN_DIR/stages.jsonl" idle; sleep 30
 $M.stages --file "$RUN_DIR/stages.jsonl" load
 # ... start the server, wait until it is healthy ...
+$M.stages --file "$RUN_DIR/stages.jsonl" ready; sleep 30
 $M.stages --file "$RUN_DIR/stages.jsonl" benchmark
 # ... run the benchmark ...
 $M.stages --file "$RUN_DIR/stages.jsonl" --end
 kill $GPU_PID $HOST_PID 2>/dev/null || true   # one may have exited already (nothing to sample)
 wait $GPU_PID $HOST_PID                        # the samplers always exit 0
 $M.summary --samples "$RUN_DIR/gpu_metrics.csv.gz" --samples "$RUN_DIR/host_metrics.csv.gz" \
-    --stages "$RUN_DIR/stages.jsonl" --baseline idle --out "$RUN_DIR/gpu_summary.json"
+    --stages "$RUN_DIR/stages.jsonl" --baseline idle --loaded-baseline ready \
+    --out "$RUN_DIR/gpu_summary.json"
 ```
 
 SIGTERM, SIGINT or SIGHUP stops the sampler. It then takes one last sample
@@ -254,6 +256,17 @@ marks, and writes, for every stage and device:
 Totals per backend add the energy of each device that counts toward it. With
 `--baseline STAGE`, each device's mean power in that stage (idle before the
 server starts, say) splits every stage's energy into static and dynamic.
+With `--loaded-baseline STAGE` as well, each device's mean power in that stage
+(the server loaded and waiting, say) splits the dynamic energy of that stage
+and every later one into **held** (the loaded server's power above the
+baseline, for the stage's duration) and **active** (the rest), so static +
+held + active is the stage's energy. A loaded model costs power with no work
+being done: on an H100 running SGLang, the GPU drew 77 W with nothing on it,
+and about 130 W with the server loaded and waiting. Without the split, that
+cost reads as the benchmark's dynamic energy. Active energy is the work itself,
+and is also unaffected by time the GPU spends waiting within the benchmark
+stage (the client starting up, say). A loaded-baseline stage that is missing
+is a warning, since it is only marked once the server is up.
 Each device's configuration, health counters and processes are copied over,
 with warnings for changed health counters, processes already on a GPU when
 sampling began, poor coverage, and samplers that failed.
@@ -266,7 +279,7 @@ takes each metric from the one that polled it most often.
 `template.py` packs this package into every generated MoE job (so the job runs
 exactly the code that generated it), configured by the `gpu_metrics` section of
 the site profile (`configs/sites/eidf.yaml`: on or off, sampling interval, idle
-baseline length, whether to sample the host). The job script:
+and ready baseline lengths, whether to sample the host). The job script:
 
 1. unpacks the package in `/dev/shm/gpu_metrics`, and installs `nvidia-ml-py`
    into a directory of its own if the image lacks `pynvml`, leaving the
@@ -274,7 +287,8 @@ baseline length, whether to sample the host). The job script:
 2. starts the GPU sampler and, if configured, the host sampler, and waits for
    the first readings;
 3. marks the stages: `setup` (environment, downloads), `idle` (a pause with
-   the GPUs untouched, the baseline), `load` (the server starting), `benchmark`
+   the GPUs untouched, the baseline), `load` (the server starting), `ready` (a
+   pause with the server up and waiting, the loaded baseline), `benchmark`
    (the client running), `shutdown`;
 4. after the server stops, ends the last stage, stops the samplers and writes
    the summary.

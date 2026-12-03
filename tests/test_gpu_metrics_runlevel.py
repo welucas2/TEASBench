@@ -140,6 +140,39 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(d["static_energy_j"] / 3.0, idle["devices"]["nvml0"]["power_w"])
         self.assertAlmostEqual(bench["totals"]["nvml"]["energy_j"], d["energy_j"])
 
+    def test_loaded_baseline_splits_dynamic_into_held_and_active(self):
+        """Expected: with a loaded baseline too, every stage from it onward
+        splits its energy into static (baseline power), held (loaded power
+        above the baseline) and active (the rest), which add up to its
+        energy; earlier stages are not split; a missing loaded-baseline stage
+        is a warning, not an error, and without a baseline it is an error.
+
+        Check: a GPU at 80 W idle, 130 W loaded and waiting, then 300 W
+        working, with counter steps every 100 ms."""
+        def watts(t):
+            return 80.0 if t < T0 + 2 else 130.0 if t < T0 + 4 else 300.0
+        rows, energy = energy_rows(watts, T0, T0 + 7)
+        samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"])
+        self.mark(("idle", T0 + 0.5), ("ready", T0 + 2.0), ("benchmark", T0 + 4.0),
+                  (None, T0 + 6.0))
+        r = summary.summarise([samples], self.stages, baseline="idle", loaded_baseline="ready")
+        self.assertEqual(r["loaded_baseline"], "ready")
+        idle, ready, bench = r["stages"]
+        self.assertNotIn("held_energy_j", idle["devices"]["nvml0"])
+        for part in (bench["devices"]["nvml0"], bench["totals"]["nvml"]):
+            self.assertAlmostEqual(part["static_energy_j"] + part["held_energy_j"]
+                                   + part["active_energy_j"], part["energy_j"], places=6)
+            # Power steps right at the stage marks, and the counter steps every
+            # 100 ms, so each end of a stage is off by up to a step's worth.
+            self.assertAlmostEqual(part["held_energy_j"], 50.0 * 2, delta=12.0)
+            self.assertAlmostEqual(part["active_energy_j"], 170.0 * 2, delta=12.0)
+        self.assertAlmostEqual(ready["totals"]["nvml"]["active_energy_j"], 0.0, places=6)
+        r = summary.summarise([samples], self.stages, baseline="idle", loaded_baseline="warm")
+        self.assertTrue(any("'warm'" in w for w in r["warnings"]))
+        self.assertNotIn("held_energy_j", r["stages"][2]["totals"]["nvml"])
+        with self.assertRaisesRegex(ValueError, "needs a baseline"):
+            summary.summarise([samples], self.stages, loaded_baseline="ready")
+
     def test_gauges_flags_and_time_counters(self):
         """Expected: gauges give time-weighted mean, min and max, with averaged
         readings (here GPM activity) taken to describe the poll interval
