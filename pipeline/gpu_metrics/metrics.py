@@ -116,6 +116,18 @@ CATALOGUE = {
         Metric("dram_bw_pct", "%", GAUGE,
                "Device memory bandwidth used, as a share of the maximum, "
                "averaged over the time since the previous reading.", averaged=True),
+        Metric("pcie_tx_mib_s", "MiB/s", GAUGE,
+               "PCIe data sent by the GPU, averaged over the time since the "
+               "previous reading. Unlike pcie_tx_bytes it cannot wrap.", averaged=True),
+        Metric("pcie_rx_mib_s", "MiB/s", GAUGE,
+               "PCIe data received by the GPU, averaged over the time since the "
+               "previous reading.", averaged=True),
+        Metric("nvlink_tx_mib_s", "MiB/s", GAUGE,
+               "NVLink data sent, all links, averaged over the time since the "
+               "previous reading.", averaged=True),
+        Metric("nvlink_rx_mib_s", "MiB/s", GAUGE,
+               "NVLink data received, all links, averaged over the time since the "
+               "previous reading.", averaged=True),
         # The host, from the host backend.
         Metric("cpu_util_pct", "%", GAUGE,
                "Share of the host's CPU time not idle, over all CPUs, averaged "

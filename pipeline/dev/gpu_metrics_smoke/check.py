@@ -56,8 +56,12 @@ def check_sampler(run, name, expect_backend):
     if meta.get("error"):
         report("WARN", f"{name} sampler error", meta["error"])
     if meta.get("unsupported"):
-        names = sorted({n for errs in meta["unsupported"].values() for n in errs})
-        report("PASS", f"{name}: unsupported metrics recorded", ", ".join(names))
+        # The host backend's device 0 never has energy (RAPL zones do), so
+        # that is not worth listing.
+        names = sorted({n for d, errs in meta["unsupported"].items() for n in errs
+                        if not (expect_backend == "host" and d == "0" and n == "energy_mj")})
+        if names:
+            report("PASS", f"{name}: unsupported metrics recorded", ", ".join(names))
     info = meta.get("backend_info") or {}
     if expect_backend == "nvml":
         report("PASS" if info.get("driver_version") else "WARN", "NVML versions", f"driver {info.get('driver_version')}, "
@@ -72,6 +76,7 @@ def main(target):
     target = Path(target)
     run = target if target.is_dir() else target.parent
     summary = load_json(target if target.is_file() else run / "gpu_summary.json")
+    gpu_meta = None
     print(f"Checking {target}\n")
 
     if target.is_dir():
@@ -82,13 +87,25 @@ def main(target):
             report("WARN" if bad else "PASS", "gpu_metrics.log", "; ".join(bad[:5]) or "no errors")
         else:
             report("FAIL", "gpu_metrics.log", "missing: the setup step did not run")
-        check_sampler(run, "gpu_metrics", GPU_BACKEND)
+        gpu_meta = check_sampler(run, "gpu_metrics", GPU_BACKEND)
         host = check_sampler(run, "host_metrics", "host")
         if host is not None and host.get("status") == "stopped":
             rapl = [d for d in host.get("supported", {}).items() if "energy_mj" in d[1]]
-            report("PASS" if rapl else "WARN", "host RAPL energy",
-                   f"{len(rapl)} zone(s) readable" if rapl else
-                   "no RAPL zone readable (needs root, or not exposed in the pod)")
+            info = host.get("backend_info") or {}
+            zones, powercap = info.get("rapl_zones"), info.get("powercap")
+            if rapl:
+                report("PASS", "host RAPL energy", f"{len(rapl)} zone(s) readable")
+            elif zones:
+                report("WARN", "host RAPL energy",
+                       f"{zones} zone(s) present but unreadable as uid {info.get('uid')} "
+                       "(energy_uj is usually root-only)")
+            elif zones == 0:
+                report("WARN", "host RAPL energy",
+                       "no RAPL zones in /sys/class/powercap"
+                       + (f" ({powercap})" if powercap is not None else "")
+                       + ": hidden from unprivileged containers, or no RAPL on this host")
+            else:
+                report("WARN", "host RAPL energy", "none readable (no diagnostics in this run)")
 
     if summary is None:
         report("FAIL", "gpu_summary.json", "missing or unreadable: no summary was written")
@@ -138,10 +155,20 @@ def main(target):
             sm = metrics.get("sm_active_pct", {})
             idle_sm = (idle or {}).get("devices", {}).get(g, {}).get("metrics", {}).get("sm_active_pct", {})
             ok = "mean" in sm and sm["mean"] > idle_sm.get("mean", 0)
+            # Why there were none, from the sampler's first read, if we have it.
+            why = ((gpu_meta or {}).get("unsupported") or {}).get(g[len(GPU_BACKEND):], {})
+            why = why.get("sm_active_pct")
             report("PASS" if ok else "FAIL", f"{name}: GPM activity",
                    ", ".join(f"{k} {metrics[k]['mean']:.1f}%" for k in
                              ("sm_active_pct", "sm_occupancy_pct", "tensor_active_pct", "dram_bw_pct")
-                             if "mean" in metrics.get(k, {})) or "no GPM readings")
+                             if "mean" in metrics.get(k, {}))
+                   or "no GPM readings" + (f" (sampler: {why})" if why else ""))
+            rates = {k: metrics[k]["mean"] for k in
+                     ("pcie_tx_mib_s", "pcie_rx_mib_s", "nvlink_tx_mib_s", "nvlink_rx_mib_s")
+                     if "mean" in metrics.get(k, {})}
+            if rates:
+                report("PASS", f"{name}: GPM PCIe and NVLink in the benchmark",
+                       ", ".join(f"{k} {v:.1f}" for k, v in rates.items()))
         else:
             report("PASS", f"{name}: GPM", "not supported on this GPU, as expected before Hopper"
                    if "A100" in str(desc.get("name")) else "reported unsupported")

@@ -556,7 +556,7 @@ def _sample(args, stop: threading.Event, state: dict) -> None:
                           backend_attempts=attempts, process_interval=args.process_interval)
         state["sampler"] = sampler
         sampler.start()
-        log(f"Sampling {sum(1 for s in sampler.supported if s)} GPU(s) via {backend.name} every "
+        log(f"Sampling {sum(1 for s in sampler.supported if s)} device(s) via {backend.name} every "
             f"{args.interval}s: {', '.join(sampler.columns)} -> {args.out}")
         sampler.run(stop, duration=args.duration)
         sampler.finish("stopped")

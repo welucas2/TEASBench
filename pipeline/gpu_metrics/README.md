@@ -196,7 +196,11 @@ read: the share of SMs busy, warp occupancy, tensor-core activity, and DRAM
 bandwidth as a share of the maximum. Memory-bound decode and compute-bound
 prefill look very different in them. Each reading covers the time since the
 previous read of that device, so with one sampler they cover the whole run.
-GPUs without GPM report them unsupported.
+GPUs without GPM report them unsupported. Two GPM samples a few milliseconds
+apart gave NaN for every metric on an H100, so the backend waits 200 ms
+(`GPM_MIN_INTERVAL_S`) after its first sample when it opens, and a read that
+comes sooner than that after the last one leaves the GPM cells empty. At
+`--interval` below 0.2 s, some GPM cells will be empty.
 
 ## Backends
 

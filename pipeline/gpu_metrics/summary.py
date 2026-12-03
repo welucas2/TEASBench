@@ -63,10 +63,42 @@ class Series:
 
     def __init__(self, points: List[Tuple[float, float]], kind: str, unit: str,
                  averaged: bool, poll_s: float, gaps: List[Tuple[float, float]], source: str):
-        self.points = points
-        self.times = [t for t, _ in points]
         self.kind, self.unit, self.averaged = kind, unit, averaged
         self.poll_s, self.gaps, self.source = poll_s, gaps, source
+        self.wraps: List[float] = []
+        self.resets: List[float] = []
+        # Times of readings that moved by half a 32-bit range or more since the
+        # one before: near enough to a wrap per reading that one may have been
+        # missed.
+        self.wrap_risks: List[float] = []
+        if kind == COUNTER:
+            points = self._unwrap(points)
+        self.points = points
+        self.times = [t for t, _ in points]
+
+    def _unwrap(self, points):
+        """Undo counter wraps. Some counters are kept in 32 bits even when the
+        library returns 64 (NVML's PCIe byte counters do, on A100 with driver
+        570), so a drop from the top half of a 32- or 64-bit range back toward
+        zero is a wrap, and the readings after it are carried on from where it
+        left off. Any other drop is a reset (a driver reload), recorded so a
+        stage spanning it is not given a change. A counter that wraps more than
+        once between readings cannot be recovered; only readings often enough
+        prevent that."""
+        out, offset, prev = [], 0, None
+        for t, v in points:
+            if prev is not None and v < prev:
+                width = next((w for w in (2**32, 2**64) if w // 2 <= prev < w), None)
+                if width is not None:
+                    offset += width
+                    self.wraps.append(t)
+                else:
+                    self.resets.append(t)
+            prev = v
+            if out and v + offset - out[-1][1] >= 2**31 and max(v, out[-1][1] - offset) < 2**32:
+                self.wrap_risks.append(t)
+            out.append((t, v + offset))
+        return out
 
     # -- counters ---------------------------------------------------------------
 
@@ -88,13 +120,14 @@ class Series:
         a, b = self.counter_at(start), self.counter_at(end)
         if a is None or b is None:
             return "the readings do not cover the stage"
-        i0 = bisect.bisect_left(self.times, start)
-        i1 = bisect.bisect_right(self.times, end)
-        lo = max(0, i0 - 1)
-        window = [v for _, v in self.points[lo:min(len(self.points), i1 + 1)]]
-        if any(y < x for x, y in zip(window, window[1:])):
+        lo = self.times[max(0, bisect.bisect_left(self.times, start) - 1)]
+        hi = self.times[min(len(self.times) - 1, bisect.bisect_right(self.times, end))]
+        if any(lo < t <= hi for t in self.resets):
             return "the counter went backwards during the stage (a driver reload?)"
         return b[0] - a[0], (b[1] - a[2], b[2] - a[1])
+
+    def wraps_in(self, start: float, end: float) -> int:
+        return sum(1 for t in self.wraps if start < t <= end)
 
     # -- gauges and flags ------------------------------------------------------------
 
@@ -236,6 +269,10 @@ def summarise_device(dev: Device, start: float, end: float) -> dict:
                 continue
             delta, (lo, hi) = got
             entry = {"delta": delta, "delta_bounds": [lo, hi], "rate_per_s": delta / (end - start)}
+            if series.wraps_in(start - series.poll_s, end + series.poll_s):
+                entry["wraps"] = series.wraps_in(start - series.poll_s, end + series.poll_s)
+            if any(start - series.poll_s < t <= end + series.poll_s for t in series.wrap_risks):
+                entry["may_have_missed_wraps"] = True
             if series.unit == "ns":
                 entry["share_of_time"] = delta / 1e9 / (end - start)
             if name == "energy_mj":
@@ -277,6 +314,11 @@ def summarise(samples_paths: Sequence, stages_path, baseline: Optional[str] = No
         for key, dev in sorted(devices.items()):
             d = summarise_device(dev, start, end)
             entry["devices"][key] = d
+            for metric, m in d["metrics"].items():
+                if m.get("may_have_missed_wraps"):
+                    warnings.append(f"stage {name!r}: {key} {metric} moved half its 32-bit range "
+                                    "or more between readings, so wraps may have been missed and "
+                                    "its change understated; read more often to be sure")
             if d["coverage"] < LOW_COVERAGE:
                 warnings.append(f"stage {name!r}: {key} readings cover only "
                                 f"{100 * d['coverage']:.0f}% of it")

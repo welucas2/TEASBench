@@ -22,7 +22,7 @@ sys.path.insert(0, str(PIPELINE_DIR))
 from gpu_metrics.backends import BackendUnavailable, open_backend  # noqa: E402
 from gpu_metrics.backends.amdsmi import AmdSmiBackend  # noqa: E402
 from gpu_metrics.backends.base import Backend  # noqa: E402
-from gpu_metrics.backends.nvml import UINT_MAX, NvmlBackend  # noqa: E402
+from gpu_metrics.backends.nvml import GPM_MIN_INTERVAL_S, UINT_MAX, NvmlBackend  # noqa: E402
 from gpu_metrics.metrics import CATALOGUE, GAUGE, Metric, invalid_reason  # noqa: E402
 from gpu_metrics.sampler import NoUsableMetrics, Sampler  # noqa: E402
 from gpu_metrics.samples import load_samples  # noqa: E402
@@ -53,6 +53,7 @@ class FakeNvml:
         self.count = count
         self.gpm_devices = set(range(count)) if gpm_devices is None else set(gpm_devices)
         self.gpm_reads = []  # (device, previous sample id, new sample id) per GPM read
+        self.gpm_nan = False  # GPM metrics come back NaN, as on an H100 for close samples
         self._samples = 0
         self.ecc_corrected = 0
         self.processes = {0: [SimpleNamespace(pid=4242, usedGpuMemory=70 * 2**30)], 1: []}
@@ -161,10 +162,10 @@ class FakeNvml:
     def nvmlGpmMetricsGet(self, request):
         self._call("nvmlGpmMetricsGet")
         self.gpm_reads.append((request.sample2.device, request.sample1.id, request.sample2.id))
-        canned = {2: 55.5, 3: 33.0, 5: 44.25, 10: 66.0}
+        canned = {2: 55.5, 3: 33.0, 5: 44.25, 10: 66.0, 20: 120.0, 21: 950.5, 60: 0.0, 61: 0.0}
         for k in range(request.numMetrics):
             m = request.metrics[k]
-            m.value = canned[m.metricId]
+            m.value = float("nan") if self.gpm_nan else canned[m.metricId]
         return request
 
     # Health, processes and configuration.
@@ -209,9 +210,27 @@ class FakeNvml:
         return out
 
 
-def open_nvml(**kwargs):
+class SteppingClock:
+    """A monotonic clock that moves on by `step` seconds each time it is read,
+    and by the time asked when slept on, so reads look a poll apart and
+    nothing really sleeps."""
+
+    def __init__(self, step=1.0):
+        self.now, self.step, self.slept = 0.0, step, []
+
+    def __call__(self):
+        self.now += self.step
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def open_nvml(clock=None, **kwargs):
     fake = FakeNvml(**kwargs)
-    backend = NvmlBackend(nvml=fake)
+    clock = clock or SteppingClock()
+    backend = NvmlBackend(nvml=fake, monotonic=clock, sleep=clock.sleep)
     backend.open()
     return backend, fake
 
@@ -255,6 +274,10 @@ class NvmlBackendTest(unittest.TestCase):
             "sm_occupancy_pct": 33.0,
             "tensor_active_pct": 44.25,
             "dram_bw_pct": 66.0,
+            "pcie_tx_mib_s": 120.0,
+            "pcie_rx_mib_s": 950.5,
+            "nvlink_tx_mib_s": 0.0,
+            "nvlink_rx_mib_s": 0.0,
         })
         self.assertEqual(dict(fake.last_field_ids), {
             186: 0, 82: 0, 197: 0, 198: 0, 138: UINT_MAX, 139: UINT_MAX})
@@ -1056,8 +1079,7 @@ class SamplerOptionsTest(unittest.TestCase):
         Check: the cross_vendor flags, and NvmlBackend.metric_sources()
         against its metrics()."""
         self.assertEqual([n for n, m in CATALOGUE.items() if m.cross_vendor], ["energy_mj"])
-        backend = NvmlBackend(FakeNvml())
-        backend.open()
+        backend, _ = open_nvml()
         self.assertEqual(set(backend.metric_sources()), {m.name for m in backend.metrics()})
 
 
@@ -1303,6 +1325,54 @@ class NvmlRunLevelTest(unittest.TestCase):
         self.assertIn("GPM not supported", errors["sm_active_pct"])
         self.assertEqual(backend.read(1, ["sm_active_pct"])[0], {"sm_active_pct": 55.5})
         self.assertEqual([d["gpm_supported"] for d in backend.devices()], [False, True])
+
+    def test_gpm_first_read_comes_long_enough_after_open(self):
+        """Expected: opening waits GPM_MIN_INTERVAL_S after the first GPM
+        sample, so a read straight after opening still measures over that long
+        and gets values (two samples milliseconds apart gave NaN on an H100,
+        and the sampler's first read decides what is supported). No wait
+        when no GPU has GPM.
+
+        Check: a clock that stands still except when slept on; the first read
+        after opening gets GPM values; a fake without GPM sleeps not at all."""
+        clock = SteppingClock(step=0.0)
+        backend, _ = open_nvml(clock=clock)
+        self.assertEqual(clock.slept, [GPM_MIN_INTERVAL_S])
+        values, errors = backend.read(0, ["sm_active_pct"])
+        self.assertEqual((values, errors), ({"sm_active_pct": 55.5}, {}))
+        clock = SteppingClock(step=0.0)
+        open_nvml(clock=clock, gpm_devices=())
+        self.assertEqual(clock.slept, [])
+
+    def test_gpm_read_too_soon_keeps_the_older_sample(self):
+        """Expected: a GPM read sooner than GPM_MIN_INTERVAL_S after the last
+        reports the GPM metrics as errors saying so, takes no sample, and the
+        next read measures from the older sample.
+
+        Check: a clock that moves 50 ms per read; read twice (the second too
+        soon), then wait and read again, and look at which samples were
+        compared."""
+        clock = SteppingClock(step=0.05)
+        backend, fake = open_nvml(clock=clock)
+        backend.read(0, ["sm_active_pct"])
+        values, errors = backend.read(0, ["sm_active_pct", "energy_mj"])
+        self.assertIn("energy_mj", values)
+        self.assertIn("200 ms between them", errors["sm_active_pct"])
+        clock.sleep(GPM_MIN_INTERVAL_S)
+        self.assertIn("sm_active_pct", backend.read(0, ["sm_active_pct"])[0])
+        (_, _, first), (_, prev, _) = fake.gpm_reads
+        self.assertEqual(prev, first)  # the skipped read took no sample
+
+    def test_gpm_nan_is_an_error_giving_the_gap(self):
+        """Expected: a GPM metric that comes back NaN is an error that says
+        how far apart the samples were, not a value.
+
+        Check: a fake whose GPM metrics are NaN, read one second apart."""
+        backend, fake = open_nvml()
+        fake.gpm_nan = True
+        values, errors = backend.read(0, ["sm_active_pct", "energy_mj"])
+        self.assertNotIn("sm_active_pct", values)
+        self.assertRegex(errors["sm_active_pct"], r"GPM gave nan over \d+ ms between samples")
 
     def test_health_processes_and_configuration(self):
         """Expected: the backend reports health counters, the processes using

@@ -208,6 +208,39 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("health counters changed", warnings)
         self.assertIn("already using it when sampling began", warnings)
 
+    def test_32_bit_counter_wraps_are_undone_and_resets_are_not(self):
+        """Expected: a counter that drops from the top half of the 32-bit range
+        back toward zero has wrapped (NVML's PCIe byte counters do, on A100),
+        so the change over a stage carries on through it and the wraps are
+        counted; a drop from lower down is a reset, and a stage spanning it
+        gets no change. A reading that moved half the range or more may have
+        hidden a wrap, and is warned about.
+
+        Check: PCIe bytes rising 1 GiB a second through two wraps; then a
+        counter dropping from 1000 to 10; then one jumping 3 GiB in a second."""
+        gib = 2**30
+        rows = [(T0 + i, 0, {"pcie_rx_bytes": (i * gib + 100) % 2**32}) for i in range(11)]
+        samples = write_samples(self.dir / "g.csv", rows, ["pcie_rx_bytes"], interval=1.0)
+        self.mark(("run", T0 + 1), (None, T0 + 9))
+        m = summary.summarise([samples], self.stages)["stages"][0]["devices"]["nvml0"]["metrics"]
+        self.assertEqual(m["pcie_rx_bytes"]["delta"], 8 * gib)
+        self.assertEqual(m["pcie_rx_bytes"]["wraps"], 2)
+
+        rows = [(T0 + i, 0, {"pcie_rx_bytes": v}) for i, v in enumerate((0, 500, 1000, 10, 20))]
+        write_samples(self.dir / "r.csv", rows, ["pcie_rx_bytes"], interval=1.0)
+        self.stages.unlink()
+        self.mark(("run", T0 + 1), (None, T0 + 4))
+        m = summary.summarise([self.dir / "r.csv"], self.stages)["stages"][0]["devices"]["nvml0"]["metrics"]
+        self.assertIn("went backwards", m["pcie_rx_bytes"]["unavailable"])
+
+        rows = [(T0 + i, 0, {"pcie_rx_bytes": v}) for i, v in enumerate((0, gib, 4 * gib - 1, 4 * gib - 1))]
+        write_samples(self.dir / "f.csv", rows, ["pcie_rx_bytes"], interval=1.0)
+        self.stages.unlink()
+        self.mark(("run", T0), (None, T0 + 3))
+        r = summary.summarise([self.dir / "f.csv"], self.stages)
+        self.assertTrue(r["stages"][0]["devices"]["nvml0"]["metrics"]["pcie_rx_bytes"]["may_have_missed_wraps"])
+        self.assertTrue(any("wraps may have been missed" in w for w in r["warnings"]))
+
     def test_a_sampler_that_could_not_run_is_reported_not_fatal(self):
         """Expected: a samples file that was never written, because its sampler
         found nothing to sample (the host backend without /proc, say), is
@@ -291,6 +324,24 @@ class HostBackendTest(unittest.TestCase):
         self.assertEqual(values["host_mem_used_bytes"], 400000 * 1024)
         self.assertIn("energy_mj", errors)
         self.assertEqual(b.read(1, ["energy_mj"])[0], {"energy_mj": 5000})
+
+    def test_info_says_why_there_is_no_rapl(self):
+        """Expected: the backend's info records what /sys/class/powercap holds,
+        and how many zones are present and readable, so a run without RAPL
+        energy says why.
+
+        Check: the fake tree (four zones, readable), then one without
+        powercap at all."""
+        b = HostBackend(root=str(self.root))
+        b.open()
+        info = b.info()
+        self.assertEqual((info["rapl_zones"], info["rapl_zones_readable"]), (4, 4))
+        self.assertIn("intel-rapl:0", info["powercap"])
+        import shutil
+        shutil.rmtree(self.root / "sys")
+        b = HostBackend(root=str(self.root))
+        b.open()
+        self.assertEqual((b.info()["rapl_zones"], b.info()["powercap"]), (0, "absent"))
 
     def test_energy_survives_a_wrap_and_an_unreadable_zone_is_unsupported(self):
         """Expected: when a zone's counter wraps, energy keeps increasing; a

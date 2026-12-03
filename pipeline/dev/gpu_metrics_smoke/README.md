@@ -71,3 +71,18 @@ checks:
 Also worth comparing by hand: the benchmark's own `metrics.json` against a
 run of the same row from before this change, to see that sampling did not
 slow it down.
+
+## Host CPU energy (RAPL)
+
+The first A100 run found no RAPL zones in its pod (`rapl_zones: 0`): the
+zones were not there to read at all, which is how container runtimes hide
+`/sys/devices/virtual/powercap` from unprivileged containers. Root alone would
+not help; a privileged container should. `rapl-check.yaml` is a one-minute pod
+that shows what a pod on a given queue can see: edit its queue line, run it
+with and without `privileged: true`, and read its log. Runs from now on also
+record what `/sys/class/powercap` held (`host_metrics.meta.json`,
+`backend_info.powercap`), and `check.py` reports it.
+
+RAPL measures whole CPU packages, so on a node shared with other jobs it
+counts their CPU energy too.
+

@@ -1,0 +1,51 @@
+# A one-minute pod that says whether RAPL CPU energy is readable on a GPU node,
+# and if not, why. Edit the two marked lines, then:
+#
+#     kubectl -n eidf230ns create -f rapl-check.yaml
+#     kubectl -n eidf230ns logs -f job/<the name it prints>
+#
+# Unprivileged containers normally see /sys/class/powercap's entries but not
+# what they point to (container runtimes hide /sys/devices/virtual/powercap
+# since the PLATYPUS power side channel, CVE-2020-8694), and energy_uj is
+# root-only. A privileged container is not hidden from, so this asks for one;
+# whether it is allowed depends on the queue and namespace policy. Run it once
+# with privileged: true and once with it removed to compare.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: rapl-check-
+  labels:
+    kueue.x-k8s.io/queue-name: eidf230ns-user-queue   # <-- the queue to test
+spec:
+  completions: 1
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: rapl-check
+        image: vllm/vllm-openai:v0.16.0   # already on the GPU nodes
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          privileged: true                # <-- remove to test an ordinary pod
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            echo "== who: $(id)"
+            echo "== CPU: $(grep -m1 'model name' /proc/cpuinfo)"
+            echo "== /sys/class/powercap:"; ls -la /sys/class/powercap 2>&1 | head -20
+            echo "== masked or mounted over (mountinfo):"; grep -i powercap /proc/self/mountinfo || echo "(nothing)"
+            echo "== zones:"
+            for z in /sys/class/powercap/intel-rapl:*; do
+                [ -e "$z" ] || { echo "$z: target missing (hidden)"; continue; }
+                a=$(cat "$z/energy_uj" 2>&1); sleep 1; b=$(cat "$z/energy_uj" 2>&1)
+                echo "$(cat "$z/name" 2>&1) ($z): $a -> $b"
+                case "$a$b" in *[!0-9]*) ;; *) echo "    = $(( (b - a) / 1000000 )) W over 1 s";; esac
+            done
+            echo "== done"
+        resources:
+          requests: {cpu: 1, memory: 4Gi}
+          limits: {cpu: 1, memory: 4Gi, nvidia.com/gpu: 1}
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-A100-SXM4-80GB

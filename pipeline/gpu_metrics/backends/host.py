@@ -78,8 +78,29 @@ class HostBackend(Backend):
                                     "last_uj": None, "offset_uj": 0})
 
     def info(self) -> dict:
+        """Versions, and what /sys/class/powercap holds, so a run without RAPL
+        energy says why: nothing there (container runtimes hide
+        /sys/devices/virtual/powercap from unprivileged containers), zones
+        that cannot be read (energy_uj is often root-only), or no RAPL on this
+        host."""
+        base = self.root / POWERCAP
+        if not base.is_dir():
+            powercap = "absent"
+        else:
+            try:
+                powercap = sorted(p.name for p in base.iterdir())[:20]
+            except OSError as e:
+                powercap = f"unreadable: {type(e).__name__}: {e}"
+        readable = []
+        for z in self._zones:
+            try:
+                int((z["path"] / "energy_uj").read_text())
+                readable.append(z["zone"])
+            except (OSError, ValueError):
+                pass
         return {"kernel": " ".join(os.uname()[2:4]) if hasattr(os, "uname") else None,
-                "rapl_zones": len(self._zones)}
+                "rapl_zones": len(self._zones), "rapl_zones_readable": len(readable),
+                "powercap": powercap, "uid": os.getuid() if hasattr(os, "getuid") else None}
 
     def devices(self) -> List[dict]:
         out = [{"index": 0, "name": "host", "kind": "host", "in_total": False}]

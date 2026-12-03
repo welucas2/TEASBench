@@ -9,6 +9,8 @@ is the choice when a stage's boundaries need to be placed more precisely.
 
 from __future__ import annotations
 
+import math
+import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..metrics import CATALOGUE, Metric
@@ -45,14 +47,25 @@ NVML_PERF_POLICY_POWER = 0
 NVML_PERF_POLICY_THERMAL = 1
 
 # GPM (GPU performance monitoring, Hopper and newer) metric IDs:
-# NVML_GPM_METRIC_SM_UTIL, _SM_OCCUPANCY, _ANY_TENSOR_UTIL, _DRAM_BW_UTIL.
+# NVML_GPM_METRIC_SM_UTIL, _SM_OCCUPANCY, _ANY_TENSOR_UTIL, _DRAM_BW_UTIL,
+# _PCIE_TX_PER_SEC, _PCIE_RX_PER_SEC, _NVLINK_TOTAL_TX_PER_SEC, _..._RX_PER_SEC.
 GPM_METRICS = {
     "sm_active_pct": 2,
     "sm_occupancy_pct": 3,
     "tensor_active_pct": 5,
     "dram_bw_pct": 10,
+    "pcie_tx_mib_s": 20,
+    "pcie_rx_mib_s": 21,
+    "nvlink_tx_mib_s": 61,
+    "nvlink_rx_mib_s": 60,
 }
 NVML_GPM_METRICS_GET_VERSION = 1
+# GPM metrics are rates and shares over the time between two samples. Two
+# samples a few milliseconds apart gave NaN for every metric on an H100
+# (driver 570), so samples closer than this are not compared: opening waits
+# this long after the first sample, and a read that comes sooner reports the
+# GPM metrics as errors and keeps the older sample for the next read.
+GPM_MIN_INTERVAL_S = 0.2
 NVML_VOLATILE_ECC = 0
 NVML_MEMORY_ERROR_TYPE_CORRECTED = 0
 NVML_MEMORY_ERROR_TYPE_UNCORRECTED = 1
@@ -81,14 +94,21 @@ SOURCES = {
                             "on older drivers)",
     "violation_power_ns": "nvmlDeviceGetViolationStatus(NVML_PERF_POLICY_POWER)",
     "violation_thermal_ns": "nvmlDeviceGetViolationStatus(NVML_PERF_POLICY_THERMAL)",
-    "pcie_tx_bytes": "field NVML_FI_DEV_PCIE_COUNT_TX_BYTES (197)",
-    "pcie_rx_bytes": "field NVML_FI_DEV_PCIE_COUNT_RX_BYTES (198)",
+    "pcie_tx_bytes": "field NVML_FI_DEV_PCIE_COUNT_TX_BYTES (197); wraps at 2**32 bytes "
+                     "(seen on A100, driver 570), which the summary undoes if it is read "
+                     "at least once per 4 GiB moved",
+    "pcie_rx_bytes": "field NVML_FI_DEV_PCIE_COUNT_RX_BYTES (198); wraps at 2**32 bytes, "
+                     "as pcie_tx_bytes",
     "nvlink_tx_kib": "field NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX (138), all links",
     "nvlink_rx_kib": "field NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX (139), all links",
     "sm_active_pct": "GPM NVML_GPM_METRIC_SM_UTIL between this read and the previous",
     "sm_occupancy_pct": "GPM NVML_GPM_METRIC_SM_OCCUPANCY between this read and the previous",
     "tensor_active_pct": "GPM NVML_GPM_METRIC_ANY_TENSOR_UTIL between this read and the previous",
     "dram_bw_pct": "GPM NVML_GPM_METRIC_DRAM_BW_UTIL between this read and the previous",
+    "pcie_tx_mib_s": "GPM NVML_GPM_METRIC_PCIE_TX_PER_SEC between this read and the previous",
+    "pcie_rx_mib_s": "GPM NVML_GPM_METRIC_PCIE_RX_PER_SEC between this read and the previous",
+    "nvlink_tx_mib_s": "GPM NVML_GPM_METRIC_NVLINK_TOTAL_TX_PER_SEC between this read and the previous",
+    "nvlink_rx_mib_s": "GPM NVML_GPM_METRIC_NVLINK_TOTAL_RX_PER_SEC between this read and the previous",
 }
 
 # A source makes one NVML query for the metrics it provides that were asked for.
@@ -102,13 +122,16 @@ def _text(value) -> str:
 class NvmlBackend(Backend):
     name = "nvml"
 
-    def __init__(self, nvml=None):
-        # Tests pass a stand-in for the pynvml module.
+    def __init__(self, nvml=None, monotonic=time.monotonic, sleep=time.sleep):
+        # Tests pass a stand-in for the pynvml module, and for the clock.
         self._nvml = nvml
+        self._monotonic, self._sleep = monotonic, sleep
         self._handles: list = []
         self._sources: List[Source] = []
-        # Per device index: [previous GPM sample, spare sample], if supported.
+        # Per device index: [previous GPM sample, spare sample], if supported,
+        # and when the previous sample was taken.
         self._gpm: Dict[int, list] = {}
+        self._gpm_taken: Dict[int, float] = {}
         self._index: Dict[int, int] = {}
 
     # -- lifecycle ----------------------------------------------------------
@@ -145,7 +168,8 @@ class NvmlBackend(Backend):
 
     def _open_gpm(self) -> None:
         """Take a first GPM sample on each device that supports GPM, so the
-        first read has a previous sample to measure from."""
+        first read has a previous sample to measure from, and wait long
+        enough that the first read can be compared with it."""
         n = self._nvml
         if not all(hasattr(n, f) for f in ("nvmlGpmQueryDeviceSupport", "nvmlGpmSampleAlloc",
                                            "nvmlGpmSampleGet", "nvmlGpmMetricsGet")):
@@ -157,8 +181,11 @@ class NvmlBackend(Backend):
                 first, spare = n.nvmlGpmSampleAlloc(), n.nvmlGpmSampleAlloc()
                 n.nvmlGpmSampleGet(h, first)
                 self._gpm[i] = [first, spare]
+                self._gpm_taken[i] = self._monotonic()
             except Exception:
                 continue
+        if self._gpm:
+            self._sleep(GPM_MIN_INTERVAL_S)
 
     def close(self) -> None:
         for samples in self._gpm.values():
@@ -167,7 +194,7 @@ class NvmlBackend(Backend):
                     self._nvml.nvmlGpmSampleFree(sample)
                 except Exception:
                     pass
-        self._gpm = {}
+        self._gpm, self._gpm_taken = {}, {}
         try:
             self._nvml.nvmlShutdown()
         except Exception:
@@ -320,6 +347,12 @@ class NvmlBackend(Backend):
             if i not in self._gpm:
                 raise RuntimeError("GPM not supported on this GPU")
             previous, spare = self._gpm[i]
+            now = self._monotonic()
+            gap = now - self._gpm_taken[i]
+            if gap < GPM_MIN_INTERVAL_S:
+                why = (f"GPM samples need {1000 * GPM_MIN_INTERVAL_S:.0f} ms between them; "
+                       f"this read came {1000 * gap:.0f} ms after the last")
+                return {}, {name: why for name in asked}
             n.nvmlGpmSampleGet(h, spare)
             request = n.c_nvmlGpmMetricsGet_t()
             request.version = NVML_GPM_METRICS_GET_VERSION
@@ -329,11 +362,14 @@ class NvmlBackend(Backend):
                 request.metrics[k].metricId = GPM_METRICS[name]
             n.nvmlGpmMetricsGet(request)
             self._gpm[i] = [spare, previous]  # this sample is the next read's previous
+            self._gpm_taken[i] = now
             got, failed = {}, {}
             for k, name in enumerate(asked):
                 m = request.metrics[k]
                 if m.nvmlReturn != 0:
                     failed[name] = self._error_string(m.nvmlReturn)
+                elif not math.isfinite(m.value):
+                    failed[name] = f"GPM gave {m.value} over {1000 * gap:.0f} ms between samples"
                 else:
                     got[name] = m.value
             return got, failed
