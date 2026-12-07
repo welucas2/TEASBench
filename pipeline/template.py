@@ -643,18 +643,24 @@ def gpu_metrics_setup(site: dict) -> str:
     """Bash for the start of the MoE job: fetch gpu_metrics, start the samplers
     and define the functions the template calls at each stage boundary:
 
-        gm_mark NAME   the stage NAME begins (setup, load, benchmark, shutdown)
-        gm_idle        the idle baseline stage: a pause with the GPUs untouched
-        gm_ready       the loaded baseline stage: a pause with the server up and
-                       waiting, just before the benchmark
-        gm_finish      end the last stage, stop the samplers, write gpu_summary.json
+        gm_mark NAME                the stage NAME begins (environment_setup,
+                                    model_loading, benchmark, server_shutdown)
+        gm_idle_baseline            the idle_baseline stage: a pause with nothing on the GPUs
+        gm_loaded_baseline WHEN     the loaded_baseline_WHEN stage (before, after): a pause
+                                    with the model loaded and the server waiting, either
+                                    side of the benchmark
+        gm_finish           end the last stage, stop the samplers, write gpu_summary.json
+                            and gpu_timeline.csv
+        gm_energy_metrics   write energy_metrics.json, once MoE-CAP's metrics.json is
+                            in the run directory
 
     The package is fetched from GitHub at the commit the job was generated
     from (gpu_metrics_source), not embedded, so the YAML stays readable. With
     GPU metrics off for the site, or if the fetch fails, the functions do
     nothing. Nothing here can fail the job: every failure is logged to
     $RUN_DIR/gpu_metrics.log."""
-    noops = ["gm_mark() { :; }", "gm_idle() { :; }", "gm_ready() { :; }", "gm_finish() { :; }"]
+    noops = ["gm_mark() { :; }", "gm_idle_baseline() { :; }", "gm_loaded_baseline() { :; }",
+             "gm_finish() { :; }", "gm_energy_metrics() { :; }"]
     cfg = site.get("gpu_metrics") or {}
     if not cfg.get("enabled"):
         return "\n".join(["# GPU metrics are off for this site (configs/sites/*.yaml gpu_metrics)."]
@@ -665,8 +671,9 @@ def gpu_metrics_setup(site: dict) -> str:
     if url is None:
         return "\n".join([f"# No GPU metrics: {warnings[-1]}"] + noops)
     interval = float(cfg.get("interval_s", 1))
-    idle = int(cfg.get("idle_seconds", 30))
-    ready = int(cfg.get("ready_seconds", 30))
+    idle = int(cfg.get("idle_baseline_seconds", 30))
+    ready = int(cfg.get("loaded_baseline_seconds", 30))
+    timeline_s = float(cfg.get("timeline_s", 5))
     host = bool(cfg.get("host", True))
     samples = ['--samples "$RUN_DIR/gpu_metrics.csv.gz"']
     run = f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics'
@@ -687,21 +694,37 @@ def gpu_metrics_setup(site: dict) -> str:
         body += [f'{run} --backend host --out "$RUN_DIR/host_metrics.csv.gz" \\',
                  f'    --interval {interval} >> $GM_LOG 2>&1 &',
                  'GM_PIDS="$GM_PIDS $!"']
-    baseline = "--baseline idle " if idle > 0 else ""
-    if idle > 0 and ready > 0:
-        baseline += "--loaded-baseline ready "
+    # Each option on a line of its own, so the job stays readable.
+    baselines = []
+    if idle > 0:
+        baselines.append('        --idle-baseline-stage idle_baseline \\')
+        if ready > 0:
+            baselines.append('        --loaded-baseline-stage loaded_baseline_before '
+                             '--loaded-baseline-stage loaded_baseline_after \\')
     body += [
         'gm_mark() { gm_py -m gpu_metrics.stages --file "$GM_STAGES" "$@" >> $GM_LOG 2>&1 || true; }',
-        (f"gm_idle() {{ gm_mark idle; sleep {idle}; }}" if idle > 0 else "gm_idle() { :; }"),
-        (f"gm_ready() {{ gm_mark ready; sleep {ready}; }}" if ready > 0 else "gm_ready() { :; }"),
+        (f"gm_idle_baseline() {{ gm_mark idle_baseline; sleep {idle}; }}" if idle > 0
+         else "gm_idle_baseline() { :; }"),
+        (f"gm_loaded_baseline() {{ gm_mark loaded_baseline_$1; sleep {ready}; }}" if ready > 0
+         else "gm_loaded_baseline() { :; }"),
         "gm_finish() {",
         "    gm_mark --end",
         "    kill $GM_PIDS 2> /dev/null || true",
         "    wait $GM_PIDS 2> /dev/null || true",
         f"    gm_py -m gpu_metrics.summary {' '.join(samples)} \\",
-        f"        --stages \"$GM_STAGES\" {baseline}\\",
+        '        --stages "$GM_STAGES" \\',
+        *baselines,
+        '        --source "$GM_SOURCE" --node "${k8s_node_name:-}" \\',
+        f'        --timeline "$RUN_DIR/gpu_timeline.csv" --timeline-step {timeline_s:g} \\',
+        '        --active-stage benchmark \\',
         '        --out "$RUN_DIR/gpu_summary.json" >> $GM_LOG 2>&1 \\',
         '        || echo "[gpu_metrics] no summary; see gpu_metrics.log"',
+        "}",
+        "# After MoE-CAP's metrics.json is in the run directory: the short account.",
+        "gm_energy_metrics() {",
+        '    gm_py -m gpu_metrics.energy_metrics --summary "$RUN_DIR/gpu_summary.json" \\',
+        '        --benchmark-metrics "$RUN_DIR/metrics.json" --out "$RUN_DIR/energy_metrics.json" \\',
+        '        >> $GM_LOG 2>&1 || echo "[gpu_metrics] no energy_metrics.json; see gpu_metrics.log"',
         "}",
         "# Wait (up to 30 s) for the GPU sampler's first readings, so the first",
         "# stage starts inside them; its metadata appears once it has them, or",
@@ -710,7 +733,7 @@ def gpu_metrics_setup(site: dict) -> str:
         '    [ -s "$RUN_DIR/gpu_metrics.meta.json" ] && break',
         "    sleep 0.2",
         "done",
-        "gm_mark setup",
+        "gm_mark environment_setup",
     ]
     lines = [
         "# GPU metrics (pipeline/gpu_metrics): sampled through the job, summarised per",

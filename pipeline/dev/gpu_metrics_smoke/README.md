@@ -34,12 +34,13 @@ short.
 
 ## Where the results are
 
-- The summary alone, in the results repo:
+- The summary and the energy timeline, in the results repo:
   `moe/eidf/<engine>/gpt-oss-20b/gsm8k_20samples/<gpu>x1/batch-size-default/<timestamp>/gpu_summary.json`
+  and `gpu_timeline.csv` beside it
 - The whole run directory, on the develop PVC:
   `/mnt/develop/outputs/TEAS_Development_Results_Private-archive-nogit/moe/eidf/<engine>/gpt-oss-20b/gsm8k_20samples/<gpu>x1/batch-size-default/<timestamp>/`,
   holding `gpu_metrics.csv.gz` and `host_metrics.csv.gz` with their
-  `.meta.json`, `gpu_stages.jsonl`, `gpu_summary.json`, `gpu_metrics.log`,
+  `.meta.json`, `gpu_stages.jsonl`, `gpu_summary.json`, `gpu_timeline.csv`, `gpu_metrics.log`,
   `timings.json` and the benchmark's own files.
 
 ## Checking a run
@@ -57,8 +58,11 @@ checks:
 | `gpu_metrics.log` | no "could not", "failed" or tracebacks |
 | GPU sampler | NVML, status stopped, few missed ticks, no gaps; driver and nvidia-ml-py versions listed |
 | host sampler | stopped, with CPU load and memory for the whole node |
-| stages | setup, idle, load, ready, benchmark, shutdown, each with GPU energy and coverage of at least 95% (ready is a warning if missing, for runs from before it was added) |
-| energy split | the benchmark's GPU energy as static + held + active, with active above zero |
+| stages | environment_setup, idle_baseline, model_loading, loaded_baseline_before, benchmark, loaded_baseline_after, server_shutdown, each with GPU energy and coverage of at least 95% (the loaded baselines are a warning if missing) |
+| energy timeline | `gpu_timeline.csv` present, every interval with GPU energy, adding up to the job's energy |
+| loaded power recovered | the loaded baselines' settled powers before and after the benchmark within 5% |
+| energy split | the benchmark's GPU energy as idle + loaded + active, with active above zero |
+| energy_metrics.json | present; the benchmark's energy breakdown and time split add up; energy per token present |
 | energy bounds | within a few percent for stages of 20 s or more |
 | idle power | a plausible idle draw (roughly 50 to 100 W for an A100 or H100) |
 | benchmark power | clearly above idle |

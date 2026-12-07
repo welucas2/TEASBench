@@ -66,12 +66,15 @@ gpu_products:
 # GPU metrics (pipeline/gpu_metrics) sampled through every MoE benchmark job:
 # energy and context (clocks, throttling, activity, memory, traffic) per stage
 # of the job, written to the run directory, with gpu_summary.json published to
-# the results repo. Sampling can never fail the job. idle_seconds is a pause,
-# with nothing running on the GPUs, whose power is the baseline that splits
-# each stage's energy into static and dynamic; 0 skips it (and the split).
-# ready_seconds is a pause with the server loaded and waiting, just before
-# the benchmark, whose power splits the benchmark's dynamic energy into held
-# (the cost of keeping the model loaded) and active (the work); 0 skips it.
+# the results repo. Sampling can never fail the job. idle_baseline_seconds is
+# a pause, with nothing on the GPUs, whose power gives every stage its idle
+# energy; 0 skips it (and the split). loaded_baseline_seconds is the length of
+# two pauses with the model loaded and the server waiting, just before and just
+# after the benchmark, whose average power splits the rest of the benchmark's
+# energy into loaded (the cost of keeping the model loaded) and active (serving
+# requests); 0 skips them.
+# timeline_s is the interval of gpu_timeline.csv, the GPUs' energy and power
+# through the job from the energy counter (published with the summary).
 # host: also sample the host's CPU load and memory (the whole node; no CPU
 # energy). A site without this section does not sample.
 # Jobs fetch pipeline/gpu_metrics from GitHub at the commit they were
@@ -81,6 +84,7 @@ gpu_products:
 gpu_metrics:
   enabled: true
   interval_s: 1
-  idle_seconds: 30
-  ready_seconds: 30
+  idle_baseline_seconds: 30
+  loaded_baseline_seconds: 30
+  timeline_s: 5
   host: true

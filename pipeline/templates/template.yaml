@@ -69,8 +69,8 @@ spec:
 
             @download_arena_hard_baseline_answers@
 
-            gm_idle
-            gm_mark load
+            gm_idle_baseline
+            gm_mark model_loading
             server_init_start_time=$(date +%s)
 
             # Start server
@@ -109,7 +109,7 @@ spec:
 
 
                 # Start client
-                gm_ready
+                gm_loaded_baseline before
                 gm_mark benchmark
                 client_start_time=$(date +%s)
                 @client_run_command@ &> $RUN_DIR/client.log
@@ -125,8 +125,9 @@ spec:
                 else
                     echo "Client crashed"
                 fi
+                gm_loaded_baseline after  # regardless of client success
                 echo "Shutting down server..."  # regardless of client success
-                gm_mark shutdown
+                gm_mark server_shutdown
                 kill $SERVER_PID
                 wait $SERVER_PID
             else
@@ -148,6 +149,7 @@ spec:
             mv detailed_results* detailed_results.jsonl
             mv output_data*.jsonl output_data.jsonl
             @expert_distribution_copy_command@
+            gm_energy_metrics
                         
             echo "Server stopped. Copying files to pvc..."
 
@@ -218,6 +220,8 @@ spec:
                                 $PVC_RUN_OUTPUT_DIR/*.yaml \
                                 $PVC_RUN_OUTPUT_DIR/timings.json \
                                 $PVC_RUN_OUTPUT_DIR/gpu_summary*.json \
+                                $PVC_RUN_OUTPUT_DIR/gpu_timeline*.csv \
+                                $PVC_RUN_OUTPUT_DIR/energy_metrics*.json \
                                 $PVC_RUN_OUTPUT_DIR/expert_distribution_record*.jsonl )
                 shopt -u nullglob
                 if [ ${#publish_files[@]} -gt 0 ]; then

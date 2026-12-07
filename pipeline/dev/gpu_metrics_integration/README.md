@@ -12,16 +12,15 @@ about RAPL CPU energy, since taken out:
 
 - vLLM on an A100;
 - SGLang on an H100, before and after the GPM fix;
-- SGLang on an H100 with the ready stage (run `20261203-1618`).
+- SGLang on an H100 with a loaded baseline before the benchmark (run `20261203-1618`).
 
 On real hardware, every part now works:
 
 - energy per stage, which agrees with NVML's own power readings to within
   0.5 W;
-- GPM activity, whose PCIe receive rates agree with the byte counters to
-  about 1%;
+- GPM activity on Hopper;
 - undoing the 32-bit PCIe counter wraps;
-- the ready stage, with its split of energy into static, held and active.
+- the loaded baseline before the benchmark, with its split of energy into idle, loaded and active.
 
 The active energy of the benchmark agreed within 3% across two different
 H100s on two different nodes (1.27 kJ measured, 1.31 kJ estimated). Over the
@@ -37,11 +36,16 @@ it could affect.
 Frozen with it:
 
 - **The summary's format.** `gpu_summary.json` keeps the schema
-  `teasbench.gpu_metrics_summary.v1`, as written down in
+  `teasbench.gpu_metrics_summary.v2`, as written down in
   `pipeline/gpu_metrics/README.md` ("The summary's format"). Fields may be
-  added; renaming or removing one, or changing what it means, needs v2.
-- **The stages.** The EIDF MoE job marks `setup`, `idle`, `load`, `ready`,
-  `benchmark` and `shutdown`, with 30 s idle and ready pauses.
+  added; renaming or removing one, or changing what it means, needs v3.
+- **The stages.** The EIDF MoE job marks `environment_setup`, `idle_baseline`,
+  `model_loading`, `loaded_baseline_before`, `benchmark`,
+  `loaded_baseline_after` and `server_shutdown`, with 30 s idle and loaded
+  pauses; baseline powers leave out each pause's first 5 s, and loaded power
+  is the average of the two loaded pauses.
+- **The published files.** `energy_metrics.json` (schema
+  `teasbench.energy_metrics.v1`), `gpu_timeline.csv` and `gpu_summary.json`.
 - **The way the job gets the code.** The job fetches `pipeline/gpu_metrics` from
   GitHub, as the archive of the commit it was generated from. That commit
   must be pushed before the job runs (see below).
@@ -108,16 +112,18 @@ Out of scope for this freeze, each to be picked up separately:
 
 | Question | Decision |
 |---|---|
-| Field names in the summary | Kept as they are (`static`, `dynamic`, `held`, `active`, `energy_j`, `power_w`, device keys like `nvml0`), and written down as v1. |
-| Waiting inside the benchmark stage (about 11 s before the first request) | No change. That time counts as static and held energy, so active energy measures the work alone. |
-| Loaded-baseline drift (120 W, then 125 W, in one ready stage) | Documented as a known limit (about 4% on active energy). The repeat test measures it. |
-| GPM PCIe transmit 25 to 35% below the byte counter | Cause unknown, and documented. Use the byte counters for PCIe totals. The multi-GPU test looks at it again with NVLink traffic. |
+| The summary's format | Schema v2, gone through point by point. Stages are named for what happens in them (`environment_setup`, `idle_baseline`, `model_loading`, `loaded_baseline_before`, `benchmark`, `loaded_baseline_after`, `server_shutdown`), and the energy split is idle + loaded + active. Keys are vendor-neutral (`totals.gpu`, `gpu0`, `host`), each recording its backend. The summary records its `source` and `node`, with file paths relative to the run directory; `metric_files` and `metric_sources` are separate; warnings are structured; top-level `totals` cover the whole job. The short published account is `energy_metrics.json` (fields in the GPU metrics README). |
+| Waiting inside the benchmark stage (about 8 s before the first busy reading) | No change to the stage. That time counts as idle and loaded energy, so active energy measures the work alone; `energy_metrics.json` splits the benchmark's time into before, during and after its active period, and averages activity over the active period only. |
+| Loaded-baseline drift (120 W, then 125 W, in one loaded baseline) | The loaded baseline stays at 30 s. The repeat test (T4) measures the drift, and the length is revisited then. Documented as a known limit (about 4% on active energy). |
+| GPM PCIe transmit 25 to 35% below the byte counter | GPM's PCIe and NVLink rates are dropped from the sampler; the byte and NVLink counters give the same transfers. |
 | Process names empty in the pod | Expected, since NVML reports host PIDs. Documented; PIDs and memory are right. |
-| `timings.json` empty when apt cannot install `jq` | `check.py` now warns. This is a pipeline problem, not a metrics one, and is reported to whoever maintains the job template: `jq` installed by apt at run time is fragile. |
+| `timings.json` empty when apt cannot install `jq` | `check.py` now warns. This is a pipeline problem, not a metrics one, and is to be reported to whoever maintains the job template: `jq` installed by apt at run time is fragile. No change to the template here. |
 | The 12-minute setup caused by an apt mirror timing out | Nothing to change in metrics, which measured it correctly (53 kJ at idle power). Worth raising with the same maintainers: a job holds its GPUs while it installs packages. |
 | RAPL CPU energy | Taken out of the host backend, along with its checks and `rapl-check.yaml`, to come back to later if wanted (see scope). |
 | The stale `pipeline/energy` line in CLAUDE.md | Replaced with a description of GPU metrics. |
-| The timeline page (power, memory, activity and PCIe against the stages) | Its generator is in the session scratchpad. Bring it into `pipeline/dev/` if it proves useful when reviewing these runs. |
+| The timeline page (power, memory, activity and PCIe against the stages) | Left out of the repo: a one-off for discussion. |
+| If a job cannot fetch the GPU metrics package | The job runs without metrics, and logs why; `check.py` then fails that run, so it is noticed. |
+| Which repository jobs fetch from | The remote holding the commit, origin first, unless the site profile sets `gpu_metrics.repo`. |
 
 ## Before starting
 
@@ -151,7 +157,8 @@ GSM8K with 20 samples, one GPU each on A100, H100 and H200.
 - All six runs pass `check.py`.
 - GPM is reported on H100 and H200, and is unsupported on A100.
 - `nvidia-ml-py` is found in each image or installs (`gpu_metrics.log`).
-- Idle power is between 50 and 100 W, and the loaded baseline is above it.
+- Idle power is between 50 and 100 W, and loaded power is above it, the same
+  within 5% before and after the benchmark.
 - The benchmark's active energy is positive and below the benchmark stage's
   energy.
 
@@ -160,14 +167,13 @@ GSM8K with 20 samples, one GPU each on A100, H100 and H200.
 `experiments/gpu-metrics-int-multigpu.csv`: gpt-oss-120b with tensor
 parallelism over 2 H100s, GSM8K with 64 samples, on vLLM and SGLang.
 
-- The summary has `nvml0` and `nvml1`, and the backend's totals list both.
-  Each total equals the sum of the two devices.
-- NVLink counters and GPM NVLink rates are above zero in the benchmark, since
+- The summary has `gpu0` and `gpu1`, and `totals.gpu` lists both. Each total
+  equals the sum of the two devices.
+- The NVLink counters (`nvlink_*_kib`) are above zero in the benchmark, since
   tensor parallelism exchanges activations between the GPUs.
 - Both GPUs show activity, and their active energies are of the same order.
 - Coverage is at least 95% on both GPUs, and the read time per device is
   under 20 ms.
-- Compare GPM's PCIe transmit rate with the byte counter again.
 
 ### T3. Long runs
 
@@ -190,8 +196,9 @@ H100. Submit the same YAML three times: `generateName` makes each submission
 a new job, and different nodes are likely.
 
 - The benchmark's active energy varies by at most 5% across the three runs.
-- Record the idle and loaded baselines, and any step in power during each
-  ready stage, to see how much they vary between GPUs and between runs.
+- Record the idle and loaded baselines' power, and any step in power during
+  each loaded pause, before and after the benchmark, to see how much they
+  vary between GPUs and between runs.
 
 ### T5. Failure paths
 
@@ -201,7 +208,7 @@ as usual.
 
 | Case | How | Expected |
 |---|---|---|
-| Server never starts | Give the server command a model path that does not exist | The summary has `setup`, `idle` and `load` only. `check.py` fails on the missing stages, which is expected here. No sampler is still running at the end. |
+| Server never starts | Give the server command a model path that does not exist | The summary has `environment_setup`, `idle_baseline` and `model_loading` only. `check.py` fails on the missing stages, which is expected here. No sampler is still running at the end. |
 | Client fails | Replace the client command with `false` | All six stages are present, with a short benchmark stage. |
 | A sampler is killed | `kubectl exec <pod> -- pkill -9 -f "gpu_metrics --out"` during the benchmark | The summary is still written, says that sampler did not finish, and covers the stages up to the kill. |
 | Fetch fails | Generate with `gpu_metrics.repo` set to a repository that does not exist | `generate.py` succeeds. The log says the fetch failed. There are no GPU metrics files, and the benchmark runs as normal. |

@@ -47,17 +47,15 @@ NVML_PERF_POLICY_POWER = 0
 NVML_PERF_POLICY_THERMAL = 1
 
 # GPM (GPU performance monitoring, Hopper and newer) metric IDs:
-# NVML_GPM_METRIC_SM_UTIL, _SM_OCCUPANCY, _ANY_TENSOR_UTIL, _DRAM_BW_UTIL,
-# _PCIE_TX_PER_SEC, _PCIE_RX_PER_SEC, _NVLINK_TOTAL_TX_PER_SEC, _..._RX_PER_SEC.
+# NVML_GPM_METRIC_SM_UTIL, _SM_OCCUPANCY, _ANY_TENSOR_UTIL, _DRAM_BW_UTIL.
+# GPM's PCIe and NVLink rates are left out: PCIe transmit read 25-35% below
+# the byte counter on H100, for no known reason, and the byte and NVLink
+# counters already give the same transfers.
 GPM_METRICS = {
     "sm_active_pct": 2,
     "sm_occupancy_pct": 3,
     "tensor_active_pct": 5,
     "dram_bw_pct": 10,
-    "pcie_tx_mib_s": 20,
-    "pcie_rx_mib_s": 21,
-    "nvlink_tx_mib_s": 61,
-    "nvlink_rx_mib_s": 60,
 }
 NVML_GPM_METRICS_GET_VERSION = 1
 # GPM metrics are rates and shares over the time between two samples. Two
@@ -105,10 +103,6 @@ SOURCES = {
     "sm_occupancy_pct": "GPM NVML_GPM_METRIC_SM_OCCUPANCY between this read and the previous",
     "tensor_active_pct": "GPM NVML_GPM_METRIC_ANY_TENSOR_UTIL between this read and the previous",
     "dram_bw_pct": "GPM NVML_GPM_METRIC_DRAM_BW_UTIL between this read and the previous",
-    "pcie_tx_mib_s": "GPM NVML_GPM_METRIC_PCIE_TX_PER_SEC between this read and the previous",
-    "pcie_rx_mib_s": "GPM NVML_GPM_METRIC_PCIE_RX_PER_SEC between this read and the previous",
-    "nvlink_tx_mib_s": "GPM NVML_GPM_METRIC_NVLINK_TOTAL_TX_PER_SEC between this read and the previous",
-    "nvlink_rx_mib_s": "GPM NVML_GPM_METRIC_NVLINK_TOTAL_RX_PER_SEC between this read and the previous",
 }
 
 # A source makes one NVML query for the metrics it provides that were asked for.

@@ -10,13 +10,14 @@ FAIL (did not work), followed by the numbers worth looking at. The exit status
 is 1 if anything failed.
 """
 
+import csv
 import json
 import sys
 from pathlib import Path
 
-STAGES = ["setup", "idle", "load", "benchmark", "shutdown"]
+STAGES = ["environment_setup", "idle_baseline", "model_loading", "benchmark", "server_shutdown"]
 # Runs from before the ready stage was added do not have it.
-OPTIONAL_STAGES = ["ready"]
+OPTIONAL_STAGES = ["loaded_baseline_before", "loaded_baseline_after"]
 results = []
 
 
@@ -71,6 +72,62 @@ def check_sampler(run, name, expect_backend):
 GPU_BACKEND = "nvml"
 
 
+def check_energy_metrics(run, job):
+    """energy_metrics.json is there, its benchmark's energy breakdown and time
+    split add up, and it has energy per token."""
+    em = load_json(run / "energy_metrics.json")
+    if em is None:
+        report("FAIL", "energy_metrics.json", "missing or unreadable")
+        return
+    bench = (em.get("stages") or {}).get("benchmark") or {}
+    problems = []
+    parts = bench.get("energy_breakdown_j")
+    if not parts:
+        problems.append("no energy breakdown")
+    elif sum(parts.values()) != bench.get("energy_j"):
+        problems.append(f"breakdown {sum(parts.values())} J is not the benchmark's {bench.get('energy_j')} J")
+    times = bench.get("time_s")
+    if not times:
+        problems.append("no active period")
+    elif abs(sum(times.values()) - bench.get("duration_s", 0)) > 0.05:
+        problems.append(f"time split {sum(times.values()):.1f} s is not the benchmark's {bench.get('duration_s')} s")
+    if bench.get("active_energy_per_token_j") is None:
+        problems.append("no energy per token")
+    if job and (em.get("whole_job") or {}).get("energy_j") != round(job["energy_j"]):
+        problems.append("whole-job energy differs from the summary's")
+    detail = (f"active {bench.get('active_energy_per_token_j')} J/token, "
+              f"{bench.get('active_energy_per_output_token_j')} J/output token, "
+              f"active period {(times or {}).get('active')} s of {bench.get('duration_s')} s")
+    report("WARN" if problems else "PASS", "energy_metrics.json",
+           "; ".join(problems) + f" ({detail})" if problems else detail)
+
+
+def check_timeline(run, summary, job):
+    """gpu_timeline.csv is there, has rows, and its intervals add up to the
+    job's GPU energy."""
+    info = summary.get("timeline")
+    if not info:
+        report("FAIL", "gpu_timeline.csv", "the summary records no timeline")
+        return
+    path = run / info["file"]
+    try:
+        with open(path, newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError as e:
+        report("FAIL", "gpu_timeline.csv", f"unreadable: {e}")
+        return
+    energies = [float(r["gpu_energy_j"]) for r in rows if r.get("gpu_energy_j")]
+    detail = (f"{len(rows)} intervals of about {info['step_s']:g} s, "
+              f"{path.stat().st_size / 1024:.0f} KB")
+    if not rows or len(energies) < len(rows):
+        report("WARN", "gpu_timeline.csv", detail + f"; {len(rows) - len(energies)} without energy")
+    elif job and abs(sum(energies) - job["energy_j"]) > 0.001 * job["energy_j"]:
+        report("FAIL", "gpu_timeline.csv", detail + f"; adds up to {sum(energies):.0f} J, "
+               f"not the job's {job['energy_j']:.0f} J")
+    else:
+        report("PASS", "gpu_timeline.csv", detail + ", adding up to the job's energy")
+
+
 def main(target):
     target = Path(target)
     run = target if target.is_dir() else target.parent
@@ -92,7 +149,22 @@ def main(target):
     if summary is None:
         report("FAIL", "gpu_summary.json", "missing or unreadable: no summary was written")
         return
-    report("PASS", "gpu_summary.json", f"schema {summary.get('schema')}")
+    if summary.get("schema") != "teasbench.gpu_metrics_summary.v2":
+        report("FAIL", "gpu_summary.json", f"schema {summary.get('schema')}, not v2: re-run "
+               "python3 -m gpu_metrics.summary on the run directory with this code")
+        return
+    source = summary.get("source") or {}
+    report("PASS" if source.get("commit") else "WARN", "gpu_summary.json",
+           f"schema v2, node {summary.get('node')}, gpu_metrics from "
+           f"{source.get('repo')} at {str(source.get('commit'))[:12]}" if source.get("commit")
+           else "schema v2, but no source commit recorded")
+    job = (summary.get("totals") or {}).get("gpu")
+    if job:
+        report("PASS", "whole job: GPU energy", f"{job['energy_j'] / 1000:.1f} kJ over "
+               f"{job['duration_s']:.0f} s, {job['power_w']:.0f} W")
+    check_timeline(run, summary, job)
+    if target.is_dir():
+        check_energy_metrics(run, job)
 
     stages = {s["name"]: s for s in summary.get("stages", [])}
     missing = [s for s in STAGES if s not in stages]
@@ -100,16 +172,26 @@ def main(target):
     report("FAIL" if missing else "PASS", "stages",
            f"missing {missing}" if missing else
            ", ".join(f"{n} {stages[n]['duration_s']:.0f} s" for n in order))
-    if "ready" not in stages:
-        report("WARN", "ready stage", "none, so no held and active energy (a run from before "
-               "it was added, ready_seconds 0, or the server never came up)")
+    before, after = stages.get("loaded_baseline_before"), stages.get("loaded_baseline_after")
+    if before and after:
+        # The settled powers the breakdown used (the first seconds of each left out).
+        bp = summary.get("baseline_power_w") or {}
+        pb = (bp.get("loaded_baseline_before") or {}).get("gpu")
+        pa = (bp.get("loaded_baseline_after") or {}).get("gpu")
+        if pb and pa:
+            change = (pa - pb) / pb
+            report("PASS" if abs(change) <= 0.05 else "WARN", "loaded power recovered after the benchmark",
+                   f"{pb:.1f} W before, {pa:.1f} W after ({100 * change:+.1f}%)")
+    if not (before or after):
+        report("WARN", "loaded baseline stages", "none, so no loaded and active energy (loaded_baseline_seconds 0, "
+               "or the server never came up)")
 
     gpus = sorted(k for k, d in summary.get("devices", {}).items() if d.get("backend") == GPU_BACKEND)
     if not gpus:
         report("FAIL", "GPU devices", "none in the summary")
     for name in order:
         s = stages.get(name)
-        tot = (s.get("totals") or {}).get(GPU_BACKEND)
+        tot = (s.get("totals") or {}).get("gpu")
         low_cov = {k: round(d["coverage"], 2) for k, d in s["devices"].items() if d.get("coverage", 1) < 0.95}
         if tot is None:
             report("FAIL", f"{name}: GPU energy", "none")
@@ -117,19 +199,20 @@ def main(target):
         lo, hi = tot["energy_j_bounds"]
         width = (hi - lo) / tot["energy_j"] if tot["energy_j"] else float("inf")
         detail = (f"{tot['energy_j']:.0f} J, {tot['power_w']:.0f} W, bounds +-{100 * width / 2:.1f}%"
-                  + (f", dynamic {tot['dynamic_energy_j']:.0f} J" if "dynamic_energy_j" in tot else "")
+                  + (f", above idle {tot['energy_j'] - tot['idle_energy_j']:.0f} J"
+                     if "idle_energy_j" in tot else "")
                   + (f", low coverage {low_cov}" if low_cov else ""))
         # Over 20 s or more the counter's ~100 ms steps should bound energy tightly.
         loose = s["duration_s"] >= 20 and width / 2 > 0.05
         report("WARN" if low_cov or loose else "PASS", f"{name}: GPU energy", detail)
         if name == "benchmark" and "active_energy_j" in tot:
-            # Held: keeping the model loaded. Active: the work. A negative
-            # active energy means the loaded baseline was above the benchmark.
+            # Resident: keeping the model loaded. Active: the work. A negative
+            # active energy means the ready stage drew more than the benchmark.
             report("PASS" if tot["active_energy_j"] > 0 else "WARN", "benchmark: GPU energy split",
-                   f"static {tot['static_energy_j']:.0f} J + held {tot['held_energy_j']:.0f} J "
+                   f"idle {tot['idle_energy_j']:.0f} J + loaded {tot['loaded_energy_j']:.0f} J "
                    f"+ active {tot['active_energy_j']:.0f} J")
 
-    idle, bench = stages.get("idle"), stages.get("benchmark")
+    idle, bench = stages.get("idle_baseline"), stages.get("benchmark")
     for g in gpus:
         desc = summary["devices"][g].get("description", {})
         name = f"{g} ({desc.get('name')})"
@@ -146,19 +229,13 @@ def main(target):
             idle_sm = (idle or {}).get("devices", {}).get(g, {}).get("metrics", {}).get("sm_active_pct", {})
             ok = "mean" in sm and sm["mean"] > idle_sm.get("mean", 0)
             # Why there were none, from the sampler's first read, if we have it.
-            why = ((gpu_meta or {}).get("unsupported") or {}).get(g[len(GPU_BACKEND):], {})
+            why = ((gpu_meta or {}).get("unsupported") or {}).get(g[len("gpu"):], {})
             why = why.get("sm_active_pct")
             report("PASS" if ok else "FAIL", f"{name}: GPM activity",
                    ", ".join(f"{k} {metrics[k]['mean']:.1f}%" for k in
                              ("sm_active_pct", "sm_occupancy_pct", "tensor_active_pct", "dram_bw_pct")
                              if "mean" in metrics.get(k, {}))
                    or "no GPM readings" + (f" (sampler: {why})" if why else ""))
-            rates = {k: metrics[k]["mean"] for k in
-                     ("pcie_tx_mib_s", "pcie_rx_mib_s", "nvlink_tx_mib_s", "nvlink_rx_mib_s")
-                     if "mean" in metrics.get(k, {})}
-            if rates:
-                report("PASS", f"{name}: GPM PCIe and NVLink in the benchmark",
-                       ", ".join(f"{k} {v:.1f}" for k, v in rates.items()))
         else:
             report("PASS", f"{name}: GPM", "not supported on this GPU, as expected before Hopper"
                    if "A100" in str(desc.get("name")) else "reported unsupported")
@@ -184,7 +261,7 @@ def main(target):
                f"changed: {health['changes']}" if health.get("changes") else
                f"unchanged {health.get('start')}")
 
-    host = ((bench or {}).get("devices") or {}).get("host0", {}).get("metrics", {})
+    host = ((bench or {}).get("devices") or {}).get("host", {}).get("metrics", {})
     if "mean" in host.get("cpu_util_pct", {}):
         report("PASS", "benchmark: host CPU load and memory (whole node)",
                f"CPU {host['cpu_util_pct']['mean']:.0f}%, memory "
@@ -211,7 +288,7 @@ def main(target):
                "stage could not be checked against it (did jq fail to install?)")
 
     for w in summary.get("warnings", []):
-        report("WARN", "summary warning", w)
+        report("WARN", f"summary warning ({w.get('code')})", w.get("text"))
 
 
 if __name__ == "__main__":

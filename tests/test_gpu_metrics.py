@@ -274,10 +274,6 @@ class NvmlBackendTest(unittest.TestCase):
             "sm_occupancy_pct": 33.0,
             "tensor_active_pct": 44.25,
             "dram_bw_pct": 66.0,
-            "pcie_tx_mib_s": 120.0,
-            "pcie_rx_mib_s": 950.5,
-            "nvlink_tx_mib_s": 0.0,
-            "nvlink_rx_mib_s": 0.0,
         })
         self.assertEqual(dict(fake.last_field_ids), {
             186: 0, 82: 0, 197: 0, 198: 0, 138: UINT_MAX, 139: UINT_MAX})

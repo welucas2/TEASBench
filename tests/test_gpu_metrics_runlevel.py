@@ -5,6 +5,7 @@ No GPU needed: samples files are written directly in the sampler's format,
 and the host backend reads a fake /proc and /sys tree.
 """
 
+import csv
 import json
 import subprocess
 import sys
@@ -117,8 +118,8 @@ class SummaryTest(unittest.TestCase):
     def test_stage_energy_with_bounds_and_baseline(self):
         """Expected: each stage's energy is the counter's change across it,
         interpolated at each end, with bounds from the readings either side
-        that contain the true energy; with a baseline stage, energy splits
-        into static (baseline power x duration) and dynamic.
+        that contain the true energy; with an idle stage, every stage gets its
+        idle energy (the idle stage's power x duration).
 
         Check: a GPU at 100 W for 2 s, then 400 W for 3 s; counter steps
         every 100 ms."""
@@ -127,26 +128,28 @@ class SummaryTest(unittest.TestCase):
         rows, energy = energy_rows(watts, T0, T0 + 6)
         samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"])
         self.mark(("idle", T0 + 0.5), ("benchmark", T0 + 2.0), (None, T0 + 5.0))
-        r = summary.summarise([samples], self.stages, baseline="idle")
+        r = summary.summarise([samples], self.stages, idle_baseline_stage="idle")
         idle, bench = r["stages"]
         truth = energy(T0 + 5.0) - energy(T0 + 2.0)
-        d = bench["devices"]["nvml0"]
+        d = bench["devices"]["gpu0"]
         lo, hi = d["energy_j_bounds"]
         self.assertLessEqual(lo, truth)
         self.assertGreaterEqual(hi, truth)
         self.assertAlmostEqual(d["energy_j"], truth, delta=0.02 * truth)
         self.assertAlmostEqual(d["power_w"], 400.0, delta=8.0)
-        self.assertAlmostEqual(idle["devices"]["nvml0"]["power_w"], 100.0, delta=8.0)
-        self.assertAlmostEqual(d["dynamic_energy_j"], d["energy_j"] - d["static_energy_j"])
-        self.assertAlmostEqual(d["static_energy_j"] / 3.0, idle["devices"]["nvml0"]["power_w"])
-        self.assertAlmostEqual(bench["totals"]["nvml"]["energy_j"], d["energy_j"])
+        self.assertAlmostEqual(idle["devices"]["gpu0"]["power_w"], 100.0, delta=8.0)
+        self.assertNotIn("dynamic_energy_j", d)
+        self.assertAlmostEqual(d["idle_energy_j"] / 3.0, idle["devices"]["gpu0"]["power_w"])
+        self.assertAlmostEqual(bench["totals"]["gpu"]["energy_j"], d["energy_j"])
+        self.assertEqual(bench["totals"]["gpu"]["backend"], "nvml")
 
-    def test_loaded_baseline_splits_dynamic_into_held_and_active(self):
-        """Expected: with a loaded baseline too, every stage from it onward
-        splits its energy into static (baseline power), held (loaded power
-        above the baseline) and active (the rest), which add up to its
-        energy; earlier stages are not split; a missing loaded-baseline stage
-        is a warning, not an error, and without a baseline it is an error.
+    def test_loaded_baseline_splits_energy_into_idle_loaded_and_active(self):
+        """Expected: with a loaded baseline stage too, every stage from it
+        onward splits its energy into idle (the idle baseline's power), loaded
+        (the loaded baseline's power above idle) and active (the rest), which
+        add up to its energy; earlier stages are not split; a missing loaded
+        baseline stage is a warning, not an error, and one without an idle
+        baseline stage is an error.
 
         Check: a GPU at 80 W idle, 130 W loaded and waiting, then 300 W
         working, with counter steps every 100 ms."""
@@ -156,23 +159,249 @@ class SummaryTest(unittest.TestCase):
         samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"])
         self.mark(("idle", T0 + 0.5), ("ready", T0 + 2.0), ("benchmark", T0 + 4.0),
                   (None, T0 + 6.0))
-        r = summary.summarise([samples], self.stages, baseline="idle", loaded_baseline="ready")
-        self.assertEqual(r["loaded_baseline"], "ready")
+        r = summary.summarise([samples], self.stages, idle_baseline_stage="idle", loaded_baseline_stages=["ready"])
+        self.assertEqual((r["idle_baseline_stage"], r["loaded_baseline_stages"]), ("idle", ["ready"]))
         idle, ready, bench = r["stages"]
-        self.assertNotIn("held_energy_j", idle["devices"]["nvml0"])
-        for part in (bench["devices"]["nvml0"], bench["totals"]["nvml"]):
-            self.assertAlmostEqual(part["static_energy_j"] + part["held_energy_j"]
+        self.assertNotIn("loaded_energy_j", idle["devices"]["gpu0"])
+        for part in (bench["devices"]["gpu0"], bench["totals"]["gpu"]):
+            self.assertAlmostEqual(part["idle_energy_j"] + part["loaded_energy_j"]
                                    + part["active_energy_j"], part["energy_j"], places=6)
             # Power steps right at the stage marks, and the counter steps every
             # 100 ms, so each end of a stage is off by up to a step's worth.
-            self.assertAlmostEqual(part["held_energy_j"], 50.0 * 2, delta=12.0)
+            self.assertAlmostEqual(part["loaded_energy_j"], 50.0 * 2, delta=12.0)
             self.assertAlmostEqual(part["active_energy_j"], 170.0 * 2, delta=12.0)
-        self.assertAlmostEqual(ready["totals"]["nvml"]["active_energy_j"], 0.0, places=6)
-        r = summary.summarise([samples], self.stages, baseline="idle", loaded_baseline="warm")
-        self.assertTrue(any("'warm'" in w for w in r["warnings"]))
-        self.assertNotIn("held_energy_j", r["stages"][2]["totals"]["nvml"])
-        with self.assertRaisesRegex(ValueError, "needs a baseline"):
-            summary.summarise([samples], self.stages, loaded_baseline="ready")
+        self.assertAlmostEqual(ready["totals"]["gpu"]["active_energy_j"], 0.0, places=6)
+        r = summary.summarise([samples], self.stages, idle_baseline_stage="idle", loaded_baseline_stages=["warm"])
+        self.assertTrue(any(w["code"] == "no_loaded_baseline_stage" and "'warm'" in w["text"]
+                            for w in r["warnings"]))
+        self.assertEqual(r["loaded_baseline_stages"], [])
+        self.assertTrue(any(w["code"] == "no_loaded_baseline" for w in r["warnings"]))
+        self.assertNotIn("loaded_energy_j", r["stages"][2]["totals"]["gpu"])
+        with self.assertRaisesRegex(ValueError, "needs an idle baseline stage"):
+            summary.summarise([samples], self.stages, loaded_baseline_stages=["ready"])
+
+    def test_two_loaded_baselines_are_averaged_and_compared(self):
+        """Expected: with loaded baselines before and after the benchmark, loaded
+        power is the average of the two, applied from the first of them on;
+        each baseline's power leaves out its first settling seconds, so the
+        stage before it (smeared across the boundary) does not leak in, and
+        the powers used are recorded; loaded power more than 5% apart in the
+        two is warned about, and within 5% is not.
+
+        Check: idle at 80 W, loaded 120 W before and 130 W after a 300 W
+        benchmark (8% apart), then 120 W and 123 W (2.5% apart), with a
+        0.5 s settling time in 2 s stages."""
+        def run(after_w):
+            def watts(t):
+                return (80.0 if t < T0 + 2 else 120.0 if t < T0 + 4
+                        else 300.0 if t < T0 + 6 else after_w)
+            rows, _ = energy_rows(watts, T0, T0 + 9)
+            samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"])
+            if self.stages.exists():
+                self.stages.unlink()
+            self.mark(("idle", T0 + 0.5), ("before", T0 + 2.0), ("benchmark", T0 + 4.0),
+                      ("after", T0 + 6.0), (None, T0 + 8.0))
+            return summary.summarise([samples], self.stages, idle_baseline_stage="idle",
+                                     loaded_baseline_stages=["before", "after"],
+                                     baseline_settle_s=0.5)
+        r = run(130.0)
+        self.assertEqual(r["loaded_baseline_stages"], ["before", "after"])
+        bp = r["baseline_power_w"]
+        self.assertEqual(r["baseline_settle_s"], 0.5)
+        self.assertAlmostEqual(bp["idle"]["gpu"], 80.0, delta=0.1)
+        self.assertAlmostEqual(bp["before"]["gpu"], 120.0, delta=0.1)
+        self.assertAlmostEqual(bp["after"]["gpu"], 130.0, delta=0.1)
+        self.assertAlmostEqual(bp["loaded_average"]["gpu"], 125.0, delta=0.1)
+        bench = r["stages"][2]["totals"]["gpu"]
+        self.assertAlmostEqual(bench["loaded_energy_j"], (125.0 - 80.0) * 2.0, delta=0.5)
+        self.assertAlmostEqual(bench["active_energy_j"], bench["energy_j"] - 125.0 * 2.0, delta=0.5)
+        self.assertNotIn("loaded_energy_j", r["stages"][0]["totals"]["gpu"])
+        self.assertIn("loaded_energy_j", r["stages"][1]["totals"]["gpu"])
+        self.assertTrue(any(w["code"] == "loaded_baselines_differ" for w in r["warnings"]))
+        r = run(123.0)
+        self.assertFalse(any(w["code"] == "loaded_baselines_differ" for w in r["warnings"]))
+
+    def test_provenance_paths_sources_and_whole_job_totals(self):
+        """Expected: the summary records where its code came from (repository
+        and commit parsed from a GitHub archive URL) and the node; with a run
+        directory given, file paths are relative to it; each device lists the
+        file each metric came from and the backend call behind it; the
+        whole-job totals add up the stages, with loaded and active energy
+        from the loaded baseline on.
+
+        Check: a run directory with a sampler's metadata naming its calls,
+        and idle baseline, loaded baseline and benchmark stages."""
+        def watts(t):
+            return 80.0 if t < T0 + 2 else 130.0 if t < T0 + 4 else 300.0
+        rows, _ = energy_rows(watts, T0, T0 + 7)
+        samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"],
+                                extra_meta={"metric_sources": {"energy_mj": "nvmlDeviceGetTotalEnergyConsumption"}})
+        self.mark(("idle", T0 + 0.5), ("ready", T0 + 2.0), ("benchmark", T0 + 4.0), (None, T0 + 6.0))
+        url = "https://github.com/someone/TEASBench/archive/" + "a" * 40 + ".tar.gz"
+        r = summary.summarise([samples], self.stages, idle_baseline_stage="idle", loaded_baseline_stages=["ready"],
+                              source=url, node="gpu8-vm01", base_dir=self.dir)
+        self.assertEqual(r["source"], {"url": url, "repo": "https://github.com/someone/TEASBench",
+                                       "commit": "a" * 40})
+        self.assertEqual(r["node"], "gpu8-vm01")
+        self.assertEqual(r["inputs"]["stages"], "stages.jsonl")
+        self.assertEqual([f["path"] for f in r["inputs"]["samples"]], ["g.csv"])
+        dev = r["devices"]["gpu0"]
+        self.assertEqual(dev["metric_files"], {"energy_mj": "g.csv"})
+        self.assertEqual(dev["metric_sources"], {"energy_mj": "nvmlDeviceGetTotalEnergyConsumption"})
+        job, stages_ = r["totals"]["gpu"], r["stages"]
+        self.assertAlmostEqual(job["energy_j"], sum(s["totals"]["gpu"]["energy_j"] for s in stages_))
+        self.assertAlmostEqual(job["duration_s"], 5.5)
+        self.assertAlmostEqual(job["active_energy_j"],
+                               sum(s["totals"]["gpu"]["active_energy_j"] for s in stages_[1:]))
+        self.assertAlmostEqual(job["power_w"], job["energy_j"] / 5.5)
+        self.assertEqual(summary.parse_source("file:///x.tar.gz"), {"url": "file:///x.tar.gz"})
+
+    def busy_run(self):
+        """Readings each second for 20 s: 80 W idle until 2 s, 130 W loaded
+        and waiting until 10 s, then busy at 300 W (utilisation 80%, SM
+        active 40%) from 13 s to 17 s, idle again at 130 W; stages idle
+        (0-2 s), ready (2-10 s), benchmark (10-19 s)."""
+        rows, e = [], 0.0
+        for i in range(21):
+            t = T0 + i
+            busy = 13 < i <= 17      # a reading covers the second before it
+            w = 80.0 if i <= 2 else 300.0 if busy else 130.0
+            if i:
+                e += w * 1000.0      # mJ over the second before this reading
+            rows.append((t, 0, {"energy_mj": round(e), "util_gpu_pct": 80.0 if busy else 0.0,
+                                "sm_active_pct": 40.0 if busy else 0.0,
+                                "violation_power_ns": 0}))
+        write_samples(self.dir / "g.csv", rows, ["energy_mj", "util_gpu_pct", "sm_active_pct",
+                                                  "violation_power_ns"], interval=1.0)
+        self.mark(("idle", T0), ("ready", T0 + 2), ("benchmark", T0 + 10), (None, T0 + 19))
+        return self.dir / "g.csv"
+
+    def test_active_period_is_when_the_gpu_was_busy(self):
+        """Expected: the benchmark's active period runs from the reading before
+        the first busy one to the last busy one; over it the GPU's energy,
+        mean power, highest one-second power, busy share, capped share and
+        mean activity are given; a stage with no busy reading has none, with
+        a warning.
+
+        Check: a GPU busy at 300 W from 13 s to 17 s of a 10-19 s benchmark."""
+        samples = self.busy_run()
+        r = summary.summarise([samples], self.stages, idle_baseline_stage="idle",
+                              loaded_baseline_stages=["ready"], active_stage="benchmark")
+        p = r["stages"][2]["active_period"]
+        self.assertAlmostEqual(p["start"], T0 + 13)
+        self.assertAlmostEqual(p["end"], T0 + 17)
+        self.assertAlmostEqual(p["energy_j"], 4 * 300.0, delta=1.0)
+        self.assertAlmostEqual(p["mean_power_w"], 300.0, delta=0.5)
+        self.assertAlmostEqual(p["peak_1s_power_w"], 300.0, delta=0.5)
+        self.assertAlmostEqual(p["gpu_busy_share"], 1.0)
+        self.assertEqual(p["power_capped_share"], 0.0)
+        self.assertIsNone(p["thermal_capped_share"])
+        self.assertEqual(p["mean_activity_pct"], {"gpu_util": 80.0, "sm_active": 40.0,
+                                                  "dram_bandwidth": None, "tensor_cores": None})
+        r = summary.summarise([samples], self.stages, active_stage="ready")
+        self.assertIsNone(r["stages"][1]["active_period"])
+        self.assertTrue(any(w["code"] == "no_active_period" for w in r["warnings"]))
+
+    def test_energy_metrics_selects_rounds_and_adds_up(self):
+        """Expected: energy_metrics.json takes each stage's duration, energy,
+        mean power and peak memory from the summary; the benchmark's energy
+        breakdown and time split add up exactly to its energy and duration
+        after rounding; energy per token, output token and request come from
+        the active energy and MoE-CAP's counts; without counts they are null,
+        with a warning.
+
+        Check: the busy run with 1000 input and 500 output tokens over 10
+        requests, then with no metrics.json."""
+        from gpu_metrics import energy_metrics
+        samples = self.busy_run()
+        r = summary.summarise([samples], self.stages, idle_baseline_stage="idle",
+                              loaded_baseline_stages=["ready"], active_stage="benchmark")
+        moe_cap = {"batch_token_profile": {"prefill_tokens": 1000, "decode_generated_tokens": 500},
+                   "quality": {"completed": 10}}
+        em = energy_metrics.build(r, moe_cap)
+        self.assertEqual(em["schema"], "teasbench.energy_metrics.v1")
+        self.assertEqual(list(em["baseline_power_w"]), ["idle", "ready", "loaded_average"])
+        self.assertEqual(list(em["stages"]), ["idle", "ready", "benchmark"])
+        b = em["stages"]["benchmark"]
+        self.assertEqual(sum(b["energy_breakdown_j"].values()), b["energy_j"])
+        self.assertAlmostEqual(sum(b["time_s"].values()), b["duration_s"], places=6)
+        self.assertEqual(b["time_s"], {"before_active": 3.0, "active": 4.0, "after_active": 2.0})
+        self.assertEqual((b["input_tokens"], b["output_tokens"], b["total_tokens"],
+                          b["requests_completed"]), (1000, 500, 1500, 10))
+        active = b["energy_breakdown_j"]["active"]
+        self.assertAlmostEqual(b["active_energy_per_token_j"], active / 1500, places=3)
+        self.assertAlmostEqual(b["active_energy_per_output_token_j"], active / 500, places=2)
+        self.assertAlmostEqual(b["active_energy_per_request_j"], active / 10, delta=0.5)
+        self.assertEqual(em["whole_job"]["energy_j"], round(r["totals"]["gpu"]["energy_j"]))
+        self.assertEqual(em["warnings"], [])
+        em = energy_metrics.build(r, None)
+        self.assertIsNone(em["stages"]["benchmark"]["active_energy_per_token_j"])
+        self.assertEqual(em["warnings"], ["no_token_counts"])
+
+    def test_energy_metrics_memory_per_gpu_and_for_all_gpus(self):
+        """Expected: each stage gives the highest memory any one GPU had
+        allocated, and the GPUs' peaks added up; the GPU count and per-GPU
+        memory come from the devices' descriptions.
+
+        Check: two GPUs holding 40 and 30 GB in the stage, with 80 GB each."""
+        from gpu_metrics import energy_metrics
+        rows = []
+        for i in range(5):
+            for gpu, gb in ((0, 40), (1, 30)):
+                rows.append((T0 + i, gpu, {"energy_mj": 100_000 * i, "mem_used_bytes": gb * 10**9}))
+        write_samples(self.dir / "g.csv", rows, ["energy_mj", "mem_used_bytes"], interval=1.0,
+                      devices=[{"index": g, "name": "GPU", "memory_total_bytes": 80 * 10**9}
+                               for g in (0, 1)])
+        self.mark(("benchmark", T0 + 1), (None, T0 + 3))
+        em = energy_metrics.build(summary.summarise([self.dir / "g.csv"], self.stages))
+        self.assertEqual((em["gpus"]["count"], em["gpus"]["memory_per_gpu_gb"]), (2, 80.0))
+        self.assertIn("power_limit_per_gpu_w", em["gpus"])
+        stage = em["stages"]["benchmark"]
+        self.assertEqual((stage["peak_memory_per_gpu_gb"], stage["peak_memory_all_gpus_gb"]),
+                         (40.0, 70.0))
+
+    def test_energy_timeline_adds_up_and_keeps_to_stages(self):
+        """Expected: the timeline cuts each stage into equal intervals of about
+        the step, none spanning two stages; each interval's energy comes from
+        the energy counter, its power is that energy over its length, and the
+        intervals add up to each stage's energy and the job's; a GPU left out
+        of the totals has its own columns but is not in the total; the
+        summary records the file, relative to the run directory.
+
+        Check: GPUs at 100 W then 400 W, and a third at 50 W not in_total;
+        stages of 7 s and 3 s with a 2 s step; the CSV read back."""
+        def watts(t):
+            return 100.0 if t < T0 + 7 else 400.0
+        rows, _ = energy_rows(watts, T0, T0 + 11)
+        other, _ = energy_rows(lambda t: 50.0, T0, T0 + 11, gpu=1)
+        write_samples(self.dir / "g.csv", rows + other, ["energy_mj"],
+                      devices=[{"index": 0}, {"index": 1, "in_total": False}])
+        self.mark(("idle", T0), ("benchmark", T0 + 7), (None, T0 + 10))
+        out = self.dir / "gpu_timeline.csv"
+        r = summary.summarise([self.dir / "g.csv"], self.stages, base_dir=self.dir,
+                              timeline_path=out, timeline_step_s=2.0)
+        self.assertEqual(r["timeline"]["file"], "gpu_timeline.csv")
+        self.assertEqual(r["timeline"]["columns"], [
+            "t_start", "t_end", "elapsed_s", "stage", "gpu_energy_j", "gpu_power_w",
+            "gpu0_energy_j", "gpu0_power_w", "gpu1_energy_j", "gpu1_power_w"])
+        with open(out, newline="") as f:
+            got = list(csv.DictReader(f))
+        self.assertEqual([g["stage"] for g in got], ["idle"] * 4 + ["benchmark"] * 2)
+        self.assertEqual(r["timeline"]["rows"], 6)
+        for g in got:
+            length = float(g["t_end"]) - float(g["t_start"])
+            self.assertAlmostEqual(length, 1.75 if g["stage"] == "idle" else 1.5, places=3)
+            expected = 100.0 if g["stage"] == "idle" else 400.0
+            self.assertAlmostEqual(float(g["gpu_power_w"]), expected, delta=0.08 * expected)
+            self.assertEqual(g["gpu_energy_j"], g["gpu0_energy_j"])
+            self.assertAlmostEqual(float(g["gpu1_power_w"]), 50.0, delta=4.0)
+        for stage in r["stages"]:
+            self.assertAlmostEqual(sum(float(g["gpu_energy_j"]) for g in got if g["stage"] == stage["name"]),
+                                   stage["totals"]["gpu"]["energy_j"], delta=0.01)
+        self.assertAlmostEqual(sum(float(g["gpu_energy_j"]) for g in got),
+                               r["totals"]["gpu"]["energy_j"], delta=0.01)
+        self.assertEqual(float(got[0]["elapsed_s"]), 0.0)
+        self.assertIsNone(summary.summarise([self.dir / "g.csv"], self.stages)["timeline"])
 
     def test_gauges_flags_and_time_counters(self):
         """Expected: gauges give time-weighted mean, min and max, with averaged
@@ -192,7 +421,7 @@ class SummaryTest(unittest.TestCase):
                                 ["sm_active_pct", "clock_sm_mhz", "clocks_event_reasons",
                                  "violation_power_ns"], interval=1.0)
         self.mark(("stage", T0 + 2), (None, T0 + 6))
-        m = summary.summarise([samples], self.stages)["stages"][0]["devices"]["nvml0"]["metrics"]
+        m = summary.summarise([samples], self.stages)["stages"][0]["devices"]["gpu0"]["metrics"]
         self.assertAlmostEqual(m["sm_active_pct"]["mean"], 45.0)  # readings at 3..6 s
         self.assertAlmostEqual(m["clock_sm_mhz"]["mean"], 35.0)   # readings at 2..5 s
         self.assertEqual(m["clocks_event_reasons"]["share_of_time_set"], {"sw_power_cap": 0.5})
@@ -201,27 +430,33 @@ class SummaryTest(unittest.TestCase):
     def test_merges_samplers_and_totals_only_what_counts(self):
         """Expected: a device in two samples files takes each metric from the
         file that polled it most often; a device whose description says it is
-        not in_total is summarised but left out of its backend's total.
+        not in_total is summarised but left out of the GPUs' total; samples
+        from a second GPU backend in the same summary are refused.
 
-        Check: GPU energy in a 0.1 s and a 1 s file; a second backend with one
-        device counted and one marked not in_total."""
+        Check: gpu0's energy in a 0.1 s and a 1 s file; a third file with
+        gpu1 counted and gpu2 marked not in_total; then a mock backend's file
+        added."""
         fast, _ = energy_rows(lambda t: 300.0, T0, T0 + 4)
         slow = [r for r in fast if abs(((r[0] - T0) + 1e-9) % 1.0) < 1e-6]
         write_samples(self.dir / "fast.csv", fast, ["energy_mj"], interval=0.1)
         write_samples(self.dir / "slow.csv", slow, ["energy_mj"], interval=1.0)
-        counted, _ = energy_rows(lambda t: 120.0, T0, T0 + 4, gpu=0)
-        inside, _ = energy_rows(lambda t: 80.0, T0, T0 + 4, gpu=1)
-        write_samples(self.dir / "other.csv", counted + inside, ["energy_mj"], backend="mock",
-                      devices=[{"index": 0, "in_total": True},
-                               {"index": 1, "in_total": False}])
+        counted, _ = energy_rows(lambda t: 120.0, T0, T0 + 4, gpu=1)
+        inside, _ = energy_rows(lambda t: 80.0, T0, T0 + 4, gpu=2)
+        write_samples(self.dir / "other.csv", counted + inside, ["energy_mj"],
+                      devices=[{"index": 1, "in_total": True},
+                               {"index": 2, "in_total": False}])
         self.mark(("run", T0 + 1), (None, T0 + 3))
         r = summary.summarise([self.dir / "slow.csv", self.dir / "fast.csv",
                                self.dir / "other.csv"], self.stages)
-        self.assertTrue(r["devices"]["nvml0"]["metric_sources"]["energy_mj"].endswith("fast.csv"))
+        self.assertTrue(r["devices"]["gpu0"]["metric_files"]["energy_mj"].endswith("fast.csv"))
         totals = r["stages"][0]["totals"]
-        self.assertEqual(totals["mock"]["devices"], ["mock0"])
-        self.assertAlmostEqual(totals["mock"]["power_w"], 120.0, delta=5.0)
-        self.assertIn("mock1", r["stages"][0]["devices"])
+        self.assertEqual(totals["gpu"]["devices"], ["gpu0", "gpu1"])
+        self.assertAlmostEqual(totals["gpu"]["power_w"], 420.0, delta=10.0)
+        self.assertIn("gpu2", r["stages"][0]["devices"])
+        mock, _ = energy_rows(lambda t: 1.0, T0, T0 + 4, gpu=5)
+        write_samples(self.dir / "mock.csv", mock, ["energy_mj"], backend="mock")
+        with self.assertRaisesRegex(ValueError, "one GPU backend"):
+            summary.summarise([self.dir / "fast.csv", self.dir / "mock.csv"], self.stages)
 
     def test_warnings_for_gaps_health_and_stray_processes(self):
         """Expected: a stage the samples cover poorly, health counters that
@@ -236,7 +471,11 @@ class SummaryTest(unittest.TestCase):
             extra_meta={"health": {"0": {"changes": {"ecc_corrected_volatile": [0, 2]}}},
                         "processes": {"0": {"at_start": [{"pid": 9}], "seen": {}}}})
         self.mark(("run", T0 + 1), (None, T0 + 5))
-        warnings = " | ".join(summary.summarise([samples], self.stages)["warnings"])
+        warnings = summary.summarise([samples], self.stages)["warnings"]
+        self.assertEqual({w["code"] for w in warnings},
+                         {"low_coverage", "health_changed", "processes_at_start"})
+        self.assertEqual({w["device"] for w in warnings}, {"gpu0"})
+        warnings = " | ".join(w["text"] for w in warnings)
         self.assertIn("cover only 50%", warnings)
         self.assertIn("health counters changed", warnings)
         self.assertIn("already using it when sampling began", warnings)
@@ -255,7 +494,7 @@ class SummaryTest(unittest.TestCase):
         rows = [(T0 + i, 0, {"pcie_rx_bytes": (i * gib + 100) % 2**32}) for i in range(11)]
         samples = write_samples(self.dir / "g.csv", rows, ["pcie_rx_bytes"], interval=1.0)
         self.mark(("run", T0 + 1), (None, T0 + 9))
-        m = summary.summarise([samples], self.stages)["stages"][0]["devices"]["nvml0"]["metrics"]
+        m = summary.summarise([samples], self.stages)["stages"][0]["devices"]["gpu0"]["metrics"]
         self.assertEqual(m["pcie_rx_bytes"]["delta"], 8 * gib)
         self.assertEqual(m["pcie_rx_bytes"]["wraps"], 2)
 
@@ -263,7 +502,7 @@ class SummaryTest(unittest.TestCase):
         write_samples(self.dir / "r.csv", rows, ["pcie_rx_bytes"], interval=1.0)
         self.stages.unlink()
         self.mark(("run", T0 + 1), (None, T0 + 4))
-        m = summary.summarise([self.dir / "r.csv"], self.stages)["stages"][0]["devices"]["nvml0"]["metrics"]
+        m = summary.summarise([self.dir / "r.csv"], self.stages)["stages"][0]["devices"]["gpu0"]["metrics"]
         self.assertIn("went backwards", m["pcie_rx_bytes"]["unavailable"])
 
         rows = [(T0 + i, 0, {"pcie_rx_bytes": v}) for i, v in enumerate((0, gib, 4 * gib - 1, 4 * gib - 1))]
@@ -271,8 +510,9 @@ class SummaryTest(unittest.TestCase):
         self.stages.unlink()
         self.mark(("run", T0), (None, T0 + 3))
         r = summary.summarise([self.dir / "f.csv"], self.stages)
-        self.assertTrue(r["stages"][0]["devices"]["nvml0"]["metrics"]["pcie_rx_bytes"]["may_have_missed_wraps"])
-        self.assertTrue(any("wraps may have been missed" in w for w in r["warnings"]))
+        self.assertTrue(r["stages"][0]["devices"]["gpu0"]["metrics"]["pcie_rx_bytes"]["may_have_missed_wraps"])
+        self.assertTrue(any(w["code"] == "may_have_missed_wraps" and "wraps may have been missed"
+                            in w["text"] for w in r["warnings"]))
 
     def test_a_sampler_that_could_not_run_is_reported_not_fatal(self):
         """Expected: a samples file that was never written, because its sampler
@@ -288,14 +528,15 @@ class SummaryTest(unittest.TestCase):
             "backend_attempts": [{"backend": "host", "error": "no /proc/stat"}]})
         self.mark(("run", T0 + 1), (None, T0 + 3))
         r = summary.summarise([gpu, self.dir / "host.csv.gz"], self.stages)
-        self.assertIn("nvml0", r["stages"][0]["devices"])
-        self.assertTrue(any("wrote no samples" in w and "no /proc/stat" in w for w in r["warnings"]))
+        self.assertIn("gpu0", r["stages"][0]["devices"])
+        self.assertTrue(any(w["code"] == "sampler_no_samples" and "no /proc/stat" in w["text"]
+                            for w in r["warnings"]))
 
     def test_command_line_writes_a_summary_or_says_why_not(self):
         """Expected: the command line writes summary.json and exits 0; a missing
-        baseline stage is a one-line error with exit 1.
+        idle stage is a one-line error with exit 1.
 
-        Check: run it, then ask for a baseline that does not exist."""
+        Check: run it, then ask for an idle stage that does not exist."""
         rows, _ = energy_rows(lambda t: 300.0, T0, T0 + 4)
         samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"])
         self.mark(("run", T0 + 1), (None, T0 + 3))
@@ -305,7 +546,7 @@ class SummaryTest(unittest.TestCase):
         result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.dir / "summary.json").read_text())["schema"], summary.SCHEMA)
-        result = subprocess.run(cmd + ["--baseline", "idle"], env=env, capture_output=True,
+        result = subprocess.run(cmd + ["--idle-baseline-stage", "idle"], env=env, capture_output=True,
                                 text=True, timeout=60)
         self.assertEqual(result.returncode, 1)
         self.assertIn("no stage named 'idle'", result.stderr)

@@ -22,8 +22,8 @@ sys.path.insert(0, str(PIPELINE_DIR))
 
 import template  # noqa: E402
 
-ON = {"gpu_metrics": {"enabled": True, "interval_s": 1, "idle_seconds": 30,
-                      "ready_seconds": 30, "host": True}}
+ON = {"gpu_metrics": {"enabled": True, "interval_s": 1, "idle_baseline_seconds": 30,
+                      "loaded_baseline_seconds": 30, "host": True}}
 
 
 def generated_scripts(tmp):
@@ -124,40 +124,50 @@ class GpuMetricsSetupTest(unittest.TestCase):
 
     def test_off_means_the_stage_functions_do_nothing(self):
         """Expected: with GPU metrics off (or no section) for the site, the job
-        still defines gm_mark, gm_idle, gm_ready and gm_finish, as no-ops, and starts
+        still defines gm_mark, gm_idle_baseline, gm_loaded_baseline, gm_finish and
+        gm_energy_metrics, as no-ops, and starts
         no sampler.
 
         Check: the setup for a site without the section."""
         script = template.gpu_metrics_setup({})
-        for fn in ("gm_mark() { :; }", "gm_idle() { :; }", "gm_ready() { :; }",
-                   "gm_finish() { :; }"):
+        for fn in ("gm_mark() { :; }", "gm_idle_baseline() { :; }", "gm_loaded_baseline() { :; }",
+                   "gm_finish() { :; }", "gm_energy_metrics() { :; }"):
             self.assertIn(fn, script)
         self.assertNotIn("python3 -m gpu_metrics", script)
 
     def test_settings_choose_interval_idle_and_host(self):
         """Expected: the site's interval is passed to the samplers; with the
         host off there is no host sampler; with no idle time there is no
-        idle stage and no baseline (nor a loaded one, which needs it); with
-        no ready time there is no ready stage and no loaded baseline.
+        idle stage and no idle-stage option (nor a ready one, which needs
+        it); with no ready time there is no ready stage or option. The summary
+        is told where the code came from and the node.
 
-        Check: the setup with host off and idle_seconds 0; with ready_seconds
-        0; and with everything on."""
+        Check: the setup with host off and idle_baseline_seconds 0; with
+        loaded_baseline_seconds 0; and with everything on."""
         script = template.gpu_metrics_setup(
-            {"gpu_metrics": {"enabled": True, "interval_s": 2, "idle_seconds": 0, "host": False}})
+            {"gpu_metrics": {"enabled": True, "interval_s": 2, "idle_baseline_seconds": 0, "host": False}})
         self.assertIn("--interval 2.0", script)
         self.assertNotIn("--backend host", script)
-        self.assertIn("gm_idle() { :; }", script)
-        self.assertNotIn("--baseline", script)
+        self.assertIn("gm_idle_baseline() { :; }", script)
+        self.assertNotIn("--idle-baseline-stage", script)
+        self.assertNotIn("--loaded-baseline-stage", script)
         full = template.gpu_metrics_setup(ON)
         self.assertIn("--backend host", full)
-        self.assertIn("gm_idle() { gm_mark idle; sleep 30; }", full)
-        self.assertIn("gm_ready() { gm_mark ready; sleep 30; }", full)
-        self.assertIn("--baseline idle --loaded-baseline ready", full)
+        self.assertIn("gm_idle_baseline() { gm_mark idle_baseline; sleep 30; }", full)
+        self.assertIn("gm_loaded_baseline() { gm_mark loaded_baseline_$1; sleep 30; }", full)
+        self.assertIn("--idle-baseline-stage idle_baseline \\", full)
+        self.assertIn("--loaded-baseline-stage loaded_baseline_before "
+                      "--loaded-baseline-stage loaded_baseline_after \\", full)
+        self.assertIn("--active-stage benchmark", full)
+        self.assertIn('--source "$GM_SOURCE" --node "${k8s_node_name:-}"', full)
+        self.assertIn('--timeline "$RUN_DIR/gpu_timeline.csv" --timeline-step 5', full)
+        fast = template.gpu_metrics_setup({"gpu_metrics": {**ON["gpu_metrics"], "timeline_s": 2.5}})
+        self.assertIn("--timeline-step 2.5", fast)
         no_ready = template.gpu_metrics_setup(
-            {"gpu_metrics": {**ON["gpu_metrics"], "ready_seconds": 0}})
-        self.assertIn("gm_ready() { :; }", no_ready)
-        self.assertIn("--baseline idle", no_ready)
-        self.assertNotIn("--loaded-baseline", no_ready)
+            {"gpu_metrics": {**ON["gpu_metrics"], "loaded_baseline_seconds": 0}})
+        self.assertIn("gm_loaded_baseline() { :; }", no_ready)
+        self.assertIn("--idle-baseline-stage idle_baseline", no_ready)
+        self.assertNotIn("--loaded-baseline-stage", no_ready)
 
 
 class GpuMetricsJobTest(unittest.TestCase):
@@ -173,8 +183,9 @@ class GpuMetricsJobTest(unittest.TestCase):
 
     def test_stages_are_marked_in_order_around_the_benchmark(self):
         """Expected: every MoE job starts the samplers right after its log is
-        set up, then marks setup, idle, load (server starting), ready (server
-        up and waiting), benchmark (client running) and shutdown, and finishes, stopping the samplers
+        set up, then marks environment_setup, idle_baseline, model_loading,
+        loaded_baseline_before, benchmark, loaded_baseline_after (whether or not
+        the client succeeded) and server_shutdown, and finishes, stopping the samplers
         and summarising, after the server stops and before the results are
         gathered, whether or not the server came up.
 
@@ -182,21 +193,28 @@ class GpuMetricsJobTest(unittest.TestCase):
         self.assertTrue(self.scripts)
         for name, script in self.scripts.items():
             order = [script.index(s) for s in (
-                "exec &> $RUN_DIR/stdout_stderr.log", "GM_DIR=", "gm_mark setup", "gm_idle\n",
-                "gm_mark load", "Server is ready!", "gm_ready\n", "gm_mark benchmark",
-                "gm_mark shutdown", "kill $SERVER_PID",
+                "exec &> $RUN_DIR/stdout_stderr.log", "GM_DIR=", "gm_mark environment_setup",
+                "gm_idle_baseline\n", "gm_mark model_loading", "Server is ready!",
+                "gm_loaded_baseline before\n", "gm_mark benchmark", "Client crashed",
+                "gm_loaded_baseline after", "gm_mark server_shutdown",
+                "kill $SERVER_PID",
                 "\ngm_finish\n", "# Saving results #")]
             self.assertEqual(order, sorted(order), name)
             finish = script.index("\ngm_finish\n")
             self.assertGreater(finish, script.index("Not starting client because server"), name)
 
     def test_summary_is_published_only_if_it_exists(self):
-        """Expected: gpu_summary.json joins the files published to the results
-        repo as a pattern, so a run with no summary still publishes.
+        """Expected: gpu_summary.json and gpu_timeline.csv join the files
+        published to the results repo as patterns, so a run with neither still
+        publishes.
 
         Check: the publish list of every generated script."""
         for name, script in self.scripts.items():
             self.assertIn("$PVC_RUN_OUTPUT_DIR/gpu_summary*.json", script, name)
+            self.assertIn("$PVC_RUN_OUTPUT_DIR/gpu_timeline*.csv", script, name)
+            self.assertIn("$PVC_RUN_OUTPUT_DIR/energy_metrics*.json", script, name)
+            self.assertLess(script.index("mv metrics*.json metrics.json"),
+                            script.index("\ngm_energy_metrics\n"), name)
 
     def test_the_metrics_steps_run_and_never_stop_the_job(self):
         """Expected: the generated GPU metrics steps fetch the sampler, sample
@@ -216,21 +234,34 @@ class GpuMetricsJobTest(unittest.TestCase):
             setup = setup.replace("GM_DIR=/dev/shm/gpu_metrics", "GM_DIR=$RUN_DIR/gm")
             run_dir = Path(tmp) / "run"
             body = (f"set -u\nRUN_DIR={run_dir}\nmkdir -p $RUN_DIR\n{setup}\n"
-                    "gm_idle\ngm_mark load; sleep 1\ngm_ready\ngm_mark benchmark; sleep 1.5\n"
-                    "gm_mark shutdown; sleep 0.5\ngm_finish\necho reached-the-end\n")
+                    "gm_idle_baseline\ngm_mark model_loading; sleep 1\ngm_loaded_baseline before\n"
+                    "gm_mark benchmark; sleep 1.5\ngm_loaded_baseline after\n"
+                    "gm_mark server_shutdown; sleep 0.5\n"
+                    "gm_finish\ngm_energy_metrics\necho reached-the-end\n")
             result = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("reached-the-end", result.stdout)
             summary = json.loads((run_dir / "gpu_summary.json").read_text())
             self.assertEqual([s["name"] for s in summary["stages"]],
-                             ["setup", "idle", "load", "ready", "benchmark", "shutdown"])
+                             ["environment_setup", "idle_baseline", "model_loading",
+                              "loaded_baseline_before", "benchmark", "loaded_baseline_after",
+                              "server_shutdown"])
             for stage in summary["stages"]:
-                self.assertIn("mock", stage["totals"], stage["name"])
-            bench = summary["stages"][4]["totals"]["mock"]
-            self.assertAlmostEqual(bench["static_energy_j"] + bench["held_energy_j"]
+                self.assertIn("gpu", stage["totals"], stage["name"])
+            self.assertEqual(summary["schema"], "teasbench.gpu_metrics_summary.v2")
+            self.assertEqual(summary["source"]["url"], f"file://{tarball}")
+            self.assertEqual(summary["timeline"]["file"], "gpu_timeline.csv")
+            self.assertGreater(summary["timeline"]["rows"], 0)
+            self.assertTrue((run_dir / "gpu_timeline.csv").exists())
+            em = json.loads((run_dir / "energy_metrics.json").read_text())
+            self.assertIn("no_token_counts", em["warnings"])  # no MoE-CAP run here
+            self.assertEqual(list(em["stages"])[-1], "server_shutdown")
+            bench = summary["stages"][4]["totals"]["gpu"]
+            self.assertEqual(bench["backend"], "mock")
+            self.assertAlmostEqual(bench["idle_energy_j"] + bench["loaded_energy_j"]
                                    + bench["active_energy_j"], bench["energy_j"], places=6)
             if sys.platform != "linux":
-                self.assertTrue(any("host_metrics" in w for w in summary["warnings"]))
+                self.assertTrue(any("host_metrics" in w["text"] for w in summary["warnings"]))
 
     def test_a_failed_fetch_means_no_metrics_but_the_job_goes_on(self):
         """Expected: if the sampler cannot be fetched, the log says so, the
@@ -245,7 +276,9 @@ class GpuMetricsJobTest(unittest.TestCase):
             setup = setup.replace("GM_DIR=/dev/shm/gpu_metrics", "GM_DIR=$RUN_DIR/gm")
             run_dir = Path(tmp) / "run"
             body = (f"set -u\nRUN_DIR={run_dir}\nmkdir -p $RUN_DIR\n{setup}\n"
-                    "gm_idle\ngm_mark load\ngm_ready\ngm_mark benchmark\ngm_mark shutdown\n"
+                    "gm_idle_baseline\ngm_mark model_loading\ngm_loaded_baseline before\ngm_mark benchmark\n"
+                    "gm_loaded_baseline after\n"
+                    "gm_mark server_shutdown\ngm_energy_metrics\n"
                     "gm_finish\necho reached-the-end\n")
             result = subprocess.run(["bash", "-c", body], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
