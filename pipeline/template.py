@@ -649,18 +649,18 @@ def gpu_metrics_setup(site: dict) -> str:
         gm_loaded_baseline WHEN     the loaded_baseline_WHEN stage (before, after): a pause
                                     with the model loaded and the server waiting, either
                                     side of the benchmark
-        gm_finish           end the last stage, stop the samplers, write gpu_summary.json
-                            and gpu_timeline.csv
-        gm_energy_metrics   write energy_metrics.json, once MoE-CAP's metrics.json is
+        gm_finish           end the last stage, stop the samplers, write
+                            hardware_metrics_detailed.json and gpu_power_timeline.csv
+        gm_hardware_metrics write hardware_metrics.json, once MoE-CAP's metrics.json is
                             in the run directory
 
     The package is fetched from GitHub at the commit the job was generated
     from (gpu_metrics_source), not embedded, so the YAML stays readable. With
     GPU metrics off for the site, or if the fetch fails, the functions do
     nothing. Nothing here can fail the job: every failure is logged to
-    $RUN_DIR/gpu_metrics.log."""
+    $RUN_DIR/hardware_monitoring.log."""
     noops = ["gm_mark() { :; }", "gm_idle_baseline() { :; }", "gm_loaded_baseline() { :; }",
-             "gm_finish() { :; }", "gm_energy_metrics() { :; }"]
+             "gm_finish() { :; }", "gm_hardware_metrics() { :; }"]
     cfg = site.get("gpu_metrics") or {}
     if not cfg.get("enabled"):
         return "\n".join(["# GPU metrics are off for this site (configs/sites/*.yaml gpu_metrics)."]
@@ -675,7 +675,7 @@ def gpu_metrics_setup(site: dict) -> str:
     ready = int(cfg.get("loaded_baseline_seconds", 30))
     timeline_s = float(cfg.get("timeline_s", 5))
     host = bool(cfg.get("host", True))
-    samples = ['--samples "$RUN_DIR/gpu_metrics.csv.gz"']
+    samples = ['--samples "$RUN_DIR/gpu_samples.csv.gz"']
     run = f'PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 -m gpu_metrics'
     body = [
         "# nvidia-ml-py goes in a directory of its own, so the server's packages are untouched.",
@@ -685,13 +685,13 @@ def gpu_metrics_setup(site: dict) -> str:
         'gm_py() { PYTHONPATH="$GM_DIR:$GM_DIR/deps" python3 "$@"; }',
         "# Started directly, not through gm_py, so $! is the sampler itself and",
         "# gm_finish's kill reaches it.",
-        f'{run} --out "$RUN_DIR/gpu_metrics.csv.gz" \\',
+        f'{run} --out "$RUN_DIR/gpu_samples.csv.gz" \\',
         f'    --interval {interval} >> $GM_LOG 2>&1 &',
         "GM_PIDS=$!",
     ]
     if host:
-        samples.append('--samples "$RUN_DIR/host_metrics.csv.gz"')
-        body += [f'{run} --backend host --out "$RUN_DIR/host_metrics.csv.gz" \\',
+        samples.append('--samples "$RUN_DIR/host_samples.csv.gz"')
+        body += [f'{run} --backend host --out "$RUN_DIR/host_samples.csv.gz" \\',
                  f'    --interval {interval} >> $GM_LOG 2>&1 &',
                  'GM_PIDS="$GM_PIDS $!"']
     # Each option on a line of its own, so the job stays readable.
@@ -700,7 +700,7 @@ def gpu_metrics_setup(site: dict) -> str:
         baselines.append('        --idle-baseline-stage idle_baseline \\')
         if ready > 0:
             baselines.append('        --loaded-baseline-stage loaded_baseline_before '
-                             '--loaded-baseline-stage loaded_baseline_after \\')
+                             '--other-baseline-stage loaded_baseline_after \\')
     body += [
         'gm_mark() { gm_py -m gpu_metrics.stages --file "$GM_STAGES" "$@" >> $GM_LOG 2>&1 || true; }',
         (f"gm_idle_baseline() {{ gm_mark idle_baseline; sleep {idle}; }}" if idle > 0
@@ -715,22 +715,22 @@ def gpu_metrics_setup(site: dict) -> str:
         '        --stages "$GM_STAGES" \\',
         *baselines,
         '        --source "$GM_SOURCE" --node "${k8s_node_name:-}" \\',
-        f'        --timeline "$RUN_DIR/gpu_timeline.csv" --timeline-step {timeline_s:g} \\',
+        f'        --timeline "$RUN_DIR/gpu_power_timeline.csv" --timeline-step {timeline_s:g} \\',
         '        --active-stage benchmark \\',
-        '        --out "$RUN_DIR/gpu_summary.json" >> $GM_LOG 2>&1 \\',
-        '        || echo "[gpu_metrics] no summary; see gpu_metrics.log"',
+        '        --out "$RUN_DIR/hardware_metrics_detailed.json" >> $GM_LOG 2>&1 \\',
+        '        || echo "[gpu_metrics] no summary; see hardware_monitoring.log"',
         "}",
         "# After MoE-CAP's metrics.json is in the run directory: the short account.",
-        "gm_energy_metrics() {",
-        '    gm_py -m gpu_metrics.energy_metrics --summary "$RUN_DIR/gpu_summary.json" \\',
-        '        --benchmark-metrics "$RUN_DIR/metrics.json" --out "$RUN_DIR/energy_metrics.json" \\',
-        '        >> $GM_LOG 2>&1 || echo "[gpu_metrics] no energy_metrics.json; see gpu_metrics.log"',
+        "gm_hardware_metrics() {",
+        '    gm_py -m gpu_metrics.hardware_metrics --summary "$RUN_DIR/hardware_metrics_detailed.json" \\',
+        '        --benchmark-metrics "$RUN_DIR/metrics.json" --out "$RUN_DIR/hardware_metrics.json" \\',
+        '        >> $GM_LOG 2>&1 || echo "[gpu_metrics] no hardware_metrics.json; see hardware_monitoring.log"',
         "}",
         "# Wait (up to 30 s) for the GPU sampler's first readings, so the first",
         "# stage starts inside them; its metadata appears once it has them, or",
         "# once it has found nothing to sample.",
         "for _ in $(seq 150); do",
-        '    [ -s "$RUN_DIR/gpu_metrics.meta.json" ] && break',
+        '    [ -s "$RUN_DIR/gpu_samples.meta.json" ] && break',
         "    sleep 0.2",
         "done",
         "gm_mark environment_setup",
@@ -739,8 +739,8 @@ def gpu_metrics_setup(site: dict) -> str:
         "# GPU metrics (pipeline/gpu_metrics): sampled through the job, summarised per",
         "# stage at the end. None of this can fail the job.",
         "GM_DIR=/dev/shm/gpu_metrics",
-        "GM_LOG=$RUN_DIR/gpu_metrics.log",
-        "GM_STAGES=$RUN_DIR/gpu_stages.jsonl",
+        "GM_LOG=$RUN_DIR/hardware_monitoring.log",
+        "GM_STAGES=$RUN_DIR/job_stages.jsonl",
         "# The sampler and summary, from the TEASBench commit this job was generated from.",
         f"GM_SOURCE={url}",
         "mkdir -p $GM_DIR/src",

@@ -31,7 +31,7 @@ import os
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-SCHEMA = "teasbench.gpu_metrics.v2"
+SCHEMA = "teasbench.hardware_samples.v2"  # was teasbench.gpu_metrics.v2: the same format
 
 
 def meta_path_for(samples_path) -> Path:

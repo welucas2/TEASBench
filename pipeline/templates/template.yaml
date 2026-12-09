@@ -149,7 +149,7 @@ spec:
             mv detailed_results* detailed_results.jsonl
             mv output_data*.jsonl output_data.jsonl
             @expert_distribution_copy_command@
-            gm_energy_metrics
+            gm_hardware_metrics
                         
             echo "Server stopped. Copying files to pvc..."
 
@@ -211,6 +211,9 @@ spec:
                 LOCAL_RUN_OUTPUT_DIR="$CLONE/$PUBLISH_SUBDIR"
                 mkdir -p "$LOCAL_RUN_OUTPUT_DIR"
 
+                # hardware_metrics.jso[n] and gpu_power_timeline.cs[v] are patterns, so a run
+                # without them still publishes; the brackets also keep them from matching
+                # hardware_metrics_detailed.json, which stays on the PVC.
                 # Copy ONLY the files we publish, and copy them from the PVC archive: metadata.json
                 # has just been enriched with the commit IDs, timings.json has just had the job
                 # duration appended, and the job yaml exists only there -- none of that is in $RUN_DIR.
@@ -219,9 +222,8 @@ spec:
                                 $PVC_RUN_OUTPUT_DIR/metadata*.json \
                                 $PVC_RUN_OUTPUT_DIR/*.yaml \
                                 $PVC_RUN_OUTPUT_DIR/timings.json \
-                                $PVC_RUN_OUTPUT_DIR/gpu_summary*.json \
-                                $PVC_RUN_OUTPUT_DIR/gpu_timeline*.csv \
-                                $PVC_RUN_OUTPUT_DIR/energy_metrics*.json \
+                                $PVC_RUN_OUTPUT_DIR/hardware_metrics.jso[n] \
+                                $PVC_RUN_OUTPUT_DIR/gpu_power_timeline.cs[v] \
                                 $PVC_RUN_OUTPUT_DIR/expert_distribution_record*.jsonl )
                 shopt -u nullglob
                 if [ ${#publish_files[@]} -gt 0 ]; then

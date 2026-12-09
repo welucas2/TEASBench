@@ -40,27 +40,27 @@ summarises afterwards:
 
 ```bash
 M="python3 -m gpu_metrics"
-$M --out "$RUN_DIR/gpu_metrics.csv.gz" & GPU_PID=$!
-$M --backend host --out "$RUN_DIR/host_metrics.csv.gz" & HOST_PID=$!
-$M.stages --file "$RUN_DIR/stages.jsonl" idle_baseline; sleep 30
-$M.stages --file "$RUN_DIR/stages.jsonl" model_loading
+$M --out "$RUN_DIR/gpu_samples.csv.gz" & GPU_PID=$!
+$M --backend host --out "$RUN_DIR/host_samples.csv.gz" & HOST_PID=$!
+$M.stages --file "$RUN_DIR/job_stages.jsonl" idle_baseline; sleep 30
+$M.stages --file "$RUN_DIR/job_stages.jsonl" model_loading
 # ... start the server, wait until it is healthy ...
-$M.stages --file "$RUN_DIR/stages.jsonl" loaded_baseline_before; sleep 30
-$M.stages --file "$RUN_DIR/stages.jsonl" benchmark
+$M.stages --file "$RUN_DIR/job_stages.jsonl" loaded_baseline_before; sleep 30
+$M.stages --file "$RUN_DIR/job_stages.jsonl" benchmark
 # ... run the benchmark ...
-$M.stages --file "$RUN_DIR/stages.jsonl" loaded_baseline_after; sleep 30
-$M.stages --file "$RUN_DIR/stages.jsonl" server_shutdown
+$M.stages --file "$RUN_DIR/job_stages.jsonl" loaded_baseline_after; sleep 30
+$M.stages --file "$RUN_DIR/job_stages.jsonl" server_shutdown
 # ... stop the server ...
-$M.stages --file "$RUN_DIR/stages.jsonl" --end
+$M.stages --file "$RUN_DIR/job_stages.jsonl" --end
 kill $GPU_PID $HOST_PID 2>/dev/null || true   # one may have exited already (nothing to sample)
 wait $GPU_PID $HOST_PID                        # the samplers always exit 0
-$M.summary --samples "$RUN_DIR/gpu_metrics.csv.gz" --samples "$RUN_DIR/host_metrics.csv.gz" \
-    --stages "$RUN_DIR/stages.jsonl" --idle-baseline-stage idle_baseline \
-    --loaded-baseline-stage loaded_baseline_before --loaded-baseline-stage loaded_baseline_after \
+$M.summary --samples "$RUN_DIR/gpu_samples.csv.gz" --samples "$RUN_DIR/host_samples.csv.gz" \
+    --stages "$RUN_DIR/job_stages.jsonl" --idle-baseline-stage idle_baseline \
+    --loaded-baseline-stage loaded_baseline_before --other-baseline-stage loaded_baseline_after \
     --active-stage benchmark \
-    --timeline "$RUN_DIR/gpu_timeline.csv" --out "$RUN_DIR/gpu_summary.json"
-$M.energy_metrics --summary "$RUN_DIR/gpu_summary.json" \
-    --benchmark-metrics "$RUN_DIR/metrics.json" --out "$RUN_DIR/energy_metrics.json"
+    --timeline "$RUN_DIR/gpu_power_timeline.csv" --out "$RUN_DIR/hardware_metrics_detailed.json"
+$M.hardware_metrics --summary "$RUN_DIR/hardware_metrics_detailed.json" \
+    --benchmark-metrics "$RUN_DIR/metrics.json" --out "$RUN_DIR/hardware_metrics.json"
 ```
 
 SIGTERM, SIGINT or SIGHUP stops the sampler. It then takes one last sample
@@ -101,7 +101,7 @@ Options:
 
 ## Output
 
-`gpu_metrics.csv`, one row per device per write:
+`gpu_samples.csv`, one row per device per write:
 
 ```
 t,gpu,energy_mj,power_mw,power_instant_mw,util_gpu_pct,util_mem_pct,...
@@ -146,7 +146,7 @@ For every value from every backend:
 One limit: a metric whose first-tick read fails only momentarily stays off for
 that device for the whole run.
 
-`gpu_metrics.meta.json` holds:
+`gpu_samples.meta.json` holds:
 
 - the schema and backend, with library and driver versions;
 - each device's static description (name, UUID, memory, power limit and its
@@ -265,21 +265,28 @@ toward it, per stage and, at the top level, for the whole job.
 
 With `--idle-baseline-stage STAGE`, each device's power in that stage (a pause
 before the server starts, with nothing on the GPU) gives every stage its
-**idle** energy: that power for the stage's duration. With one or more
-`--loaded-baseline-stage STAGE` as well (pauses with the model loaded and the
-server waiting, before and after the benchmark), each device's **loaded
-power** is the average of its power in those stages. It splits the rest of
-the energy of every stage from the first of them on into **loaded** (the
-loaded power above idle, for the stage's duration: the cost of keeping the
-model loaded) and **active** (the rest: serving requests), so idle + loaded +
-active is the stage's energy. A loaded model costs power with no work being
-done: on one H100 running SGLang, the GPU drew 71 W with nothing on it and
-122 W with the model loaded and the server waiting. Active energy is
-unaffected by time the GPU spends waiting within the benchmark stage (the
-client starting up, say). A missing loaded baseline stage is a warning, since
-it is only marked once the server is up; loaded power more than 5% apart
-before and after the benchmark is a warning too (`loaded_baselines_differ`):
-the loaded state was not recovered.
+**idle** energy: that power for the stage's duration. With
+`--loaded-baseline-stage STAGE` as well (a pause with the model loaded and the
+server waiting, just before the benchmark), each device's power in that stage
+is its **loaded power**. It splits the rest of the energy of that stage and
+every later one into **loaded** (the loaded power above idle, for the stage's
+duration: the cost of keeping the model loaded) and **active** (the rest:
+serving requests), so idle + loaded + active is the stage's energy. A loaded
+model costs power with no work being done: on one H100 running SGLang, the
+GPU drew 71 W with nothing on it and 122 W with the model loaded and the
+server waiting. Active energy is unaffected by time the GPU spends waiting
+within the benchmark stage (the client starting up, say). A missing loaded
+baseline stage is a warning, since it is only marked once the server is up.
+
+The loaded pause before the benchmark is the one used: it is the state the
+benchmark started from. Any power the GPU draws above it afterwards (it is
+warmer after serving: on one H100, 127 W after against 122 W before) is a
+consequence of the work, and counts as active. Each `--other-baseline-stage
+STAGE`, such as the loaded pause after the benchmark, is measured the same way
+and reported in `baseline_power_w`, but not used. Whether it matches the
+loaded baseline, and what to do if it does not, is left to post-processing.
+In the summary's per-stage breakdown, that pause's active energy is simply its
+power above the loaded baseline, over its length.
 
 A baseline stage's power is measured from the energy counter after its first
 `--baseline-settle` seconds (5 by default), or over all of it if it is under
@@ -307,17 +314,22 @@ takes each metric from the one that polled it most often.
 
 ### The summary's format
 
-`gpu_summary.json` has the schema `teasbench.gpu_metrics_summary.v2`, fixed
-from the feature freeze (December 2026) so that summaries in the results repo
-stay comparable. Fields may be added under v2. Renaming or removing a field,
-or changing what one means, needs v3. (v1, written by the smoke tests only,
-used backend-named keys and a static/dynamic/held split; re-run the summary
-on such a run directory to get v2.)
+`hardware_metrics_detailed.json` is the full summary, kept on the PVC with the
+raw samples (it is not published: `hardware_metrics.json` is). Its schema is
+`teasbench.hardware_metrics_detailed.v1`, fixed from the feature freeze
+(December 2026) so that summaries stay comparable. Fields may be added under
+v1. Renaming or removing a field, or changing what one means, needs v2.
+Before the files were renamed, smoke tests wrote it as `gpu_summary.json`,
+schema `teasbench.gpu_metrics_summary`: v1 used backend-named keys and a
+static/dynamic/held split; v2 (the 7 December smoke runs) split against the
+average of the loaded pauses before and after the benchmark; v3 is this
+format under its old name. Re-run the summary on such a run directory to get
+the current one.
 
 ```
-schema, source {url, repo, commit}, node, idle_baseline_stage, loaded_baseline_stages[],
-baseline_settle_s, baseline_power_w {<baseline stage>: {gpu, gpu0, ..., settled_from_s},
-                                    loaded_average: {gpu, gpu0, ...}}
+schema, source {url, repo, commit}, node, idle_baseline_stage, loaded_baseline_stage,
+other_baseline_stages[], baseline_settle_s,
+baseline_power_w {<baseline stage>: {gpu, gpu0, ..., settled_from_s}}
 inputs:   samples[] (path, backend, status, error, poll_s, truncated, stats), stages
 timeline:          file, step_s, rows, columns[]             (with --timeline)
 totals.<kind>:     the whole job: duration_s, energy_j, energy_j_bounds, power_w, backend,
@@ -325,7 +337,7 @@ totals.<kind>:     the whole job: duration_s, energy_j, energy_j_bounds, power_w
 stages[]: name, start, end (Unix seconds), duration_s
   totals.<kind>:   energy_j, energy_j_bounds, power_w, backend, devices[],
                    idle_energy_j                    (with --idle-baseline-stage)
-                   loaded_energy_j, active_energy_j (with --loaded-baseline-stage, from the first on)
+                   loaded_energy_j, active_energy_j (with --loaded-baseline-stage, from it on)
   active_period:   start, end, duration_s, energy_j, mean_power_w, peak_1s_power_w,
                    gpu_busy_share, power_capped_share, thermal_capped_share,
                    mean_activity_pct {gpu_util, sm_active, dram_bandwidth, tensor_cores}
@@ -357,8 +369,8 @@ warnings[]:        code, stage, device, text
   reader can tell what each number means on each vendor's hardware.
 - Warning codes: `sampler_no_samples`, `samples_truncated`, `sampler_failed`,
   `sampler_error`, `no_end_mark`, `empty_stage`, `may_have_missed_wraps`,
-  `low_coverage`, `no_loaded_baseline_stage`, `no_loaded_baseline`,
-  `loaded_baselines_differ`, `health_changed`,
+  `low_coverage`, `no_loaded_baseline_stage`, `no_other_baseline_stage`,
+  `health_changed`,
   `processes_at_start`, `timeline_gaps`, `no_active_stage`, `no_active_period`.
 - Stage names in the EIDF MoE job are `environment_setup`, `idle_baseline`,
   `model_loading`, `loaded_baseline_before`, `benchmark`,
@@ -366,11 +378,15 @@ warnings[]:        code, stage, device, text
   below). `source` is the GitHub archive the job
   fetched this package from, and `node` the Kubernetes node it ran on.
 
-### energy_metrics.json
+### hardware_metrics.json
 
-The short account of a run's GPU energy, about 2 KB, published to the results
-repo beside MoE-CAP's `metrics.json`. It is a selection from
-`gpu_summary.json`, rounded for reading, plus MoE-CAP's token counts for
+Schema `teasbench.hardware_metrics.v1`. The short account of what the hardware did
+in a run, about 2 KB, published to the results repo beside MoE-CAP's
+`metrics.json` (which covers the model's performance and quality). Before the
+files were renamed it was `energy_metrics.json`: schema v1, in the 7 December
+smoke runs, used the average of the two loaded pauses; v2 is this format under
+its old name. It is a selection from
+`hardware_metrics_detailed.json`, rounded for reading, plus MoE-CAP's token counts for
 energy per token: every figure in it can be traced to one in the summary.
 Rounding never breaks a sum: the active part of the energy breakdown is the
 rounded total less the other two parts, and likewise for the time split.
@@ -403,15 +419,15 @@ added up; shares and activity averaged over the GPUs).
 | `gpus.memory_per_gpu_gb` | each GPU's memory (GB, 10^9 bytes) |
 | `gpus.measured_with` | the library read: `nvml` |
 | `baseline_power_w.idle_baseline` | idle power: the idle_baseline stage after its first 5 s |
-| `baseline_power_w.loaded_baseline_before`, `loaded_baseline_after` | loaded power before and after the benchmark, likewise. More than 5% apart gives the warning `loaded_baselines_differ` |
-| `baseline_power_w.loaded_average` | the average of the two: the loaded power the energy breakdown uses |
+| `baseline_power_w.loaded_baseline_before` | loaded power: the loaded pause before the benchmark, likewise. The energy breakdown uses this |
+| `baseline_power_w.loaded_baseline_after` | the loaded pause after the benchmark, likewise. Reported, not used: compare it with the one before in post-processing |
 | `stages.<stage>.duration_s` | how long the stage lasted |
 | `stages.<stage>.energy_j` | the GPUs' energy over the stage |
 | `stages.<stage>.mean_power_w` | that energy over the stage's duration |
 | `stages.<stage>.peak_memory_per_gpu_gb` | the most memory any one GPU had allocated in the stage: compare with `gpus.memory_per_gpu_gb`. Mostly the engine's reservation (weights and KV cache pool), not what the model needs |
 | `stages.<stage>.peak_memory_all_gpus_gb` | each GPU's peak allocation in the stage, added up (the same as the above with one GPU) |
 | `benchmark.energy_breakdown_j.idle` | `baseline_power_w.idle_baseline` over the benchmark's duration: what the GPUs draw with nothing on them |
-| `benchmark.energy_breakdown_j.loaded` | `baseline_power_w.loaded_average` less idle power, over the benchmark's duration: the cost of keeping the model loaded |
+| `benchmark.energy_breakdown_j.loaded` | `baseline_power_w.loaded_baseline_before` less idle power, over the benchmark's duration: the cost of keeping the model loaded |
 | `benchmark.energy_breakdown_j.active` | the rest: the energy of serving the requests. The three add up to `benchmark.energy_j` |
 | `benchmark.time_s.before_active` | waiting before the first busy reading (the client starting) |
 | `benchmark.time_s.active` | the active period: from the first to the last reading with the GPUs busy |
@@ -431,8 +447,8 @@ added up; shares and activity averaged over the GPUs).
 
 ### The energy timeline
 
-With `--timeline PATH`, the summary step also writes `gpu_timeline.csv`: the
-GPUs' energy through the job, small enough to publish with the summary (a few
+With `--timeline PATH`, the summary step also writes `gpu_power_timeline.csv`: the
+GPUs' energy through the job, small enough to publish beside `hardware_metrics.json` (a few
 KB for a typical job). Each stage is cut into equal intervals of about
 `--timeline-step` seconds (5 by default), so no interval spans two stages.
 Each interval's energy is the energy counter's change over it, interpolated
@@ -491,16 +507,26 @@ host, and optionally which repository to fetch from). The job script:
 4. after the server stops, ends the last stage, stops the samplers and writes
    the summary and the timeline;
 5. once MoE-CAP's `metrics.json` is in the run directory, writes
-   `energy_metrics.json`.
+   `hardware_metrics.json`.
 
 The run directory, archived to the PVC as usual, then holds
-`gpu_metrics.csv.gz` and `host_metrics.csv.gz` with their `.meta.json`,
-`gpu_stages.jsonl`, `gpu_summary.json`, `gpu_timeline.csv`,
-`energy_metrics.json` and `gpu_metrics.log`. `energy_metrics.json`,
-`gpu_timeline.csv` and `gpu_summary.json` are also published to the results
-repo; the raw samples stay on the PVC. If anything in this
+`gpu_samples.csv.gz` and `host_samples.csv.gz` with their `.meta.json`,
+`job_stages.jsonl`, `hardware_metrics_detailed.json`, `gpu_power_timeline.csv`,
+`hardware_metrics.json` and `hardware_monitoring.log`. `hardware_metrics.json` and
+`gpu_power_timeline.csv` are also published to the results repo; the detailed
+summary, the raw samples, the stage marks and the log stay on the PVC.
+
+| File | Holds | Where |
+|---|---|---|
+| `hardware_metrics.json` | the headline: what the hardware did, per stage, and the benchmark's energy breakdown and energy per token | PVC and results repo |
+| `gpu_power_timeline.csv` | GPU energy and power every ~5 s | PVC and results repo |
+| `hardware_metrics_detailed.json` | the full summary: every metric, per stage and device, for diagnosis | PVC |
+| `gpu_samples.csv.gz` + `.meta.json` | raw GPU readings, once a second, and the sampler's metadata | PVC |
+| `host_samples.csv.gz` + `.meta.json` | raw host readings (CPU load, memory) | PVC |
+| `job_stages.jsonl` | the stage marks | PVC |
+| `hardware_monitoring.log` | the code fetch, the samplers and the summary step | PVC | If anything in this
 fails (the fetch, no GPU library, a sampler that cannot start),
-it is logged in `gpu_metrics.log` and the benchmark carries on; if the fetch
+it is logged in `hardware_monitoring.log` and the benchmark carries on; if the fetch
 fails, the job has no GPU metrics at all.
 
 Fetching rather than embedding keeps the job YAML readable, and ties every run

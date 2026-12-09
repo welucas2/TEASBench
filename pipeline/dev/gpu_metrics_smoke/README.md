@@ -1,7 +1,7 @@
 # GPU metrics smoke test on EIDF
 
 Two small MoE jobs that check the GPU metrics wiring on real hardware: that the
-samplers start, every stage gets energy, the summary is written and published,
+samplers start, every stage gets energy, the outputs are written and published,
 and the benchmark is unaffected. Each takes roughly 10 to 15 minutes, most of
 it environment setup and model loading.
 
@@ -34,20 +34,21 @@ short.
 
 ## Where the results are
 
-- The summary and the energy timeline, in the results repo:
-  `moe/eidf/<engine>/gpt-oss-20b/gsm8k_20samples/<gpu>x1/batch-size-default/<timestamp>/gpu_summary.json`
-  and `gpu_timeline.csv` beside it
+- The headline and the power timeline, in the results repo:
+  `moe/eidf/<engine>/gpt-oss-20b/gsm8k_20samples/<gpu>x1/batch-size-default/<timestamp>/hardware_metrics.json`
+  and `gpu_power_timeline.csv` beside it
 - The whole run directory, on the develop PVC:
   `/mnt/develop/outputs/TEAS_Development_Results_Private-archive-nogit/moe/eidf/<engine>/gpt-oss-20b/gsm8k_20samples/<gpu>x1/batch-size-default/<timestamp>/`,
-  holding `gpu_metrics.csv.gz` and `host_metrics.csv.gz` with their
-  `.meta.json`, `gpu_stages.jsonl`, `gpu_summary.json`, `gpu_timeline.csv`, `gpu_metrics.log`,
+  holding `gpu_samples.csv.gz` and `host_samples.csv.gz` with their
+  `.meta.json`, `job_stages.jsonl`, `hardware_metrics_detailed.json`, `hardware_metrics.json`,
+  `gpu_power_timeline.csv`, `hardware_monitoring.log`,
   `timings.json` and the benchmark's own files.
 
 ## Checking a run
 
 ```bash
 python3 check.py RUN_DIR            # the run directory, copied off the PVC
-python3 check.py gpu_summary.json   # or only the summary from the results repo
+python3 check.py hardware_metrics_detailed.json   # or only the detailed summary, from the PVC
 ```
 
 Each line is PASS, WARN (worked, but worth a look) or FAIL (did not work). It
@@ -55,14 +56,14 @@ checks:
 
 | check | success looks like |
 |---|---|
-| `gpu_metrics.log` | no "could not", "failed" or tracebacks |
+| `hardware_monitoring.log` | no "could not", "failed" or tracebacks |
 | GPU sampler | NVML, status stopped, few missed ticks, no gaps; driver and nvidia-ml-py versions listed |
 | host sampler | stopped, with CPU load and memory for the whole node |
 | stages | environment_setup, idle_baseline, model_loading, loaded_baseline_before, benchmark, loaded_baseline_after, server_shutdown, each with GPU energy and coverage of at least 95% (the loaded baselines are a warning if missing) |
-| energy timeline | `gpu_timeline.csv` present, every interval with GPU energy, adding up to the job's energy |
+| energy timeline | `gpu_power_timeline.csv` present, every interval with GPU energy, adding up to the job's energy |
 | loaded power recovered | the loaded baselines' settled powers before and after the benchmark within 5% |
 | energy split | the benchmark's GPU energy as idle + loaded + active, with active above zero |
-| energy_metrics.json | present; the benchmark's energy breakdown and time split add up; energy per token present |
+| hardware_metrics.json | present; the benchmark's energy breakdown and time split add up; energy per token present |
 | energy bounds | within a few percent for stages of 20 s or more |
 | idle power | a plausible idle draw (roughly 50 to 100 W for an A100 or H100) |
 | benchmark power | clearly above idle |

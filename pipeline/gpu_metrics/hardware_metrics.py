@@ -1,13 +1,14 @@
-"""The short, published account of a run's GPU energy: energy_metrics.json.
+"""The short, published account of what the hardware did in a run:
+hardware_metrics.json, beside MoE-CAP's metrics.json.
 
-    python3 -m gpu_metrics.energy_metrics --summary gpu_summary.json \\
-        [--benchmark-metrics metrics.json] --out energy_metrics.json
+    python3 -m gpu_metrics.hardware_metrics --summary hardware_metrics_detailed.json \\
+        [--benchmark-metrics metrics.json] --out hardware_metrics.json
 
-A selection from gpu_summary.json (which holds everything, for diagnosis),
+A selection from hardware_metrics_detailed.json (which holds everything, for diagnosis),
 rounded for reading, with the benchmark's token counts from MoE-CAP's
 metrics.json for energy per token. It computes nothing the summary has not:
 every figure here can be traced to one there. The fields are described in
-pipeline/gpu_metrics/README.md ("energy_metrics.json").
+pipeline/gpu_metrics/README.md ("hardware_metrics.json").
 
 Rounding never breaks a sum: in each stage's energy breakdown the active part
 is the rounded total less the other rounded parts, and likewise for the
@@ -23,7 +24,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-SCHEMA = "teasbench.energy_metrics.v1"
+SCHEMA = "teasbench.hardware_metrics.v1"  # was energy_metrics.v2
 BENCHMARK_STAGE = "benchmark"
 
 
@@ -67,9 +68,9 @@ def build(summary: dict, benchmark_metrics: Optional[dict] = None,
                  "power_limit_per_gpu_w": round(limit / 1000) if limit else None,
                  "memory_per_gpu_gb": _round(memory / 1e9 if memory else None),
                  "measured_with": backend},
-        # The baseline powers the energy breakdown used, all GPUs together:
-        # each baseline stage's power after its settling time, and the
-        # average of the loaded ones.
+        # Each baseline stage's power after its settling time, all GPUs
+        # together: the idle and loaded baselines the energy breakdown used,
+        # and any other (the loaded pause after the benchmark), reported only.
         "baseline_power_w": {name: _round(p.get("gpu"))
                              for name, p in (summary.get("baseline_power_w") or {}).items()},
         "stages": {},
@@ -157,25 +158,27 @@ def _benchmark(s, tot, energy, benchmark_metrics, warnings) -> dict:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="python3 -m gpu_metrics.energy_metrics",
-                                     description="Write energy_metrics.json from gpu_summary.json.")
-    parser.add_argument("--summary", required=True, help="gpu_summary.json (schema v2)")
+    parser = argparse.ArgumentParser(prog="python3 -m gpu_metrics.hardware_metrics",
+                                     description="Write hardware_metrics.json from "
+                                                 "hardware_metrics_detailed.json.")
+    parser.add_argument("--summary", required=True, help="hardware_metrics_detailed.json")
     parser.add_argument("--benchmark-metrics", help="MoE-CAP's metrics.json, for token counts")
     parser.add_argument("--benchmark-stage", default=BENCHMARK_STAGE,
                         help=f"the stage the client ran in (default {BENCHMARK_STAGE})")
-    parser.add_argument("--out", required=True, help="energy_metrics.json to write")
+    parser.add_argument("--out", required=True, help="hardware_metrics.json to write")
     args = parser.parse_args(argv)
     try:
         summary = json.loads(Path(args.summary).read_text(encoding="utf-8"))
-        if summary.get("schema") != "teasbench.gpu_metrics_summary.v2":
-            raise ValueError(f"{args.summary}: schema {summary.get('schema')!r}, not v2")
+        if summary.get("schema") != "teasbench.hardware_metrics_detailed.v1":
+            raise ValueError(f"{args.summary}: schema {summary.get('schema')!r}, not "
+                             "teasbench.hardware_metrics_detailed.v1")
         metrics = None
         if args.benchmark_metrics and Path(args.benchmark_metrics).exists():
             metrics = json.loads(Path(args.benchmark_metrics).read_text(encoding="utf-8"))
         result = build(summary, metrics, args.benchmark_stage)
         Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     except Exception as e:
-        print(f"[gpu_metrics.energy_metrics] {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"[gpu_metrics.hardware_metrics] {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     return 0
 

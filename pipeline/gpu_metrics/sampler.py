@@ -2,7 +2,7 @@
 
 Usage (from pipeline/, or with pipeline/ on PYTHONPATH):
 
-    python3 -m gpu_metrics --out RUN_DIR/gpu_metrics.csv &
+    python3 -m gpu_metrics --out RUN_DIR/gpu_samples.csv &
     ... start the server, run the benchmark ...
     kill $!     # SIGTERM: takes a last sample, writes the run statistics
 

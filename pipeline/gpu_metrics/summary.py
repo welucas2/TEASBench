@@ -1,10 +1,11 @@
 """Summarise a run's GPU (and host) metrics over its stages.
 
-    python3 -m gpu_metrics.summary --samples gpu_metrics.csv.gz [--samples host.csv.gz] \\
+    python3 -m gpu_metrics.summary --samples gpu_samples.csv.gz [--samples host_samples.csv.gz] \\
         --stages stages.jsonl [--idle-baseline-stage idle_baseline \\
-        [--loaded-baseline-stage loaded_baseline_before \\
-         --loaded-baseline-stage loaded_baseline_after]] [--active-stage benchmark] \\
-        [--timeline gpu_timeline.csv] [--source URL] [--node NAME] --out summary.json
+        [--loaded-baseline-stage loaded_baseline_before
+         [--other-baseline-stage loaded_baseline_after]]] [--active-stage benchmark] \\
+        [--timeline gpu_power_timeline.csv] [--source URL] [--node NAME] \\
+        --out hardware_metrics_detailed.json
 
 For every stage (gpu_metrics.stages) and every device in the samples:
 
@@ -33,19 +34,22 @@ Totals per kind (totals.gpu) add the energy of every device that counts toward
 them (a device whose description sets in_total false is left out); the
 summary's top-level totals add up the stages.
 
-With --idle-baseline-stage STAGE, each device's mean power in that stage (a
-pause before the server starts, with nothing on the GPU) gives every stage its
-idle energy: that power for the stage's duration. With one or more
---loaded-baseline-stage STAGE too (pauses with the model loaded and the server
-waiting, before and after the benchmark), each device's loaded power is the
-average of its mean power in those stages, and it splits the rest of the
-energy of every stage from the first of them on into loaded energy (the loaded
-power above idle, for the stage's duration: the cost of keeping the model
-loaded) and active energy (the rest: serving requests), so idle + loaded +
-active = energy. Keeping a model loaded costs power with no work done (on an
-H100, about 122 W loaded and waiting against 71 W with nothing on it);
-without the split, that cost would read as work. Loaded power more than 5%
-apart in the first and last loaded baseline is warned about.
+With --idle-baseline-stage STAGE, each device's power in that stage (a pause
+before the server starts, with nothing on the GPU) gives every stage its idle
+energy: that power for the stage's duration. With --loaded-baseline-stage
+STAGE too (a pause with the model loaded and the server waiting, just before
+the benchmark), each device's power in that stage is its loaded power, which
+splits the rest of the energy of that stage and every later one into loaded
+energy (the loaded power above idle, for the stage's duration: the cost of
+keeping the model loaded) and active energy (the rest: serving requests), so
+idle + loaded + active = energy. Keeping a model loaded costs power with no
+work done (on an H100, about 122 W loaded and waiting against 71 W with
+nothing on it); without the split, that cost would read as work.
+
+Each --other-baseline-stage STAGE (say, a second loaded pause after the
+benchmark) is measured the same way and reported in baseline_power_w, but not
+used: whether it matches the loaded baseline, and what to make of it if not,
+is left to whoever reads the summary.
 
 With --active-stage STAGE (the benchmark), that stage also gets its active
 period: from the reading before the first one in which any GPU reported a
@@ -74,11 +78,8 @@ from . import stages as stages_mod
 from .metrics import CATALOGUE, COUNTER, FLAGS
 from .samples import load_samples, meta_path_for
 
-SCHEMA = "teasbench.gpu_metrics_summary.v2"
+SCHEMA = "teasbench.hardware_metrics_detailed.v1"  # was gpu_metrics_summary.v3
 LOW_COVERAGE = 0.95
-# Loaded power before and after the benchmark more than this far apart (as a
-# share of the first) is warned about: the loaded state was not recovered.
-LOADED_BASELINES_DIFFER = 0.05
 # A baseline stage's power is measured after this long into it, leaving out
 # the stage before it (smeared across the boundary by up to a reading's
 # spacing) and anything still settling: the tail of the benchmark, say.
@@ -507,10 +508,11 @@ def write_timeline(path, columns: List[str], rows: List[dict]) -> None:
 
 
 def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optional[str] = None,
-              loaded_baseline_stages: Sequence[str] = (), source: Optional[str] = None,
+              loaded_baseline_stage: Optional[str] = None, source: Optional[str] = None,
               node: Optional[str] = None, base_dir=None, timeline_path=None,
               timeline_step_s: float = TIMELINE_STEP_S, active_stage: Optional[str] = None,
-              baseline_settle_s: float = BASELINE_SETTLE_S) -> dict:
+              baseline_settle_s: float = BASELINE_SETTLE_S,
+              other_baseline_stages: Sequence[str] = ()) -> dict:
     """The summary (schema v2). base_dir, if given (the run directory), makes
     the file paths in it relative to that directory. timeline_path, if given,
     is where to write the energy timeline (timeline())."""
@@ -518,8 +520,7 @@ def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optiona
     devices, files, warnings = load_devices(samples_paths, base)
     if not devices:
         raise ValueError("no device readings in the samples")
-    loaded_baseline_stages = list(loaded_baseline_stages or [])
-    if loaded_baseline_stages and idle_baseline_stage is None:
+    if loaded_baseline_stage is not None and idle_baseline_stage is None:
         raise ValueError("a loaded baseline stage needs an idle baseline stage too")
     spans = stages_mod.load(stages_path)
     if not spans:
@@ -601,41 +602,20 @@ def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optiona
                     d["idle_energy_j"] = idle[key] * s["duration_s"]
             for tot in s["totals"].values():
                 tot["idle_energy_j"] = sum(idle.get(k, 0.0) for k in tot["devices"]) * s["duration_s"]
-    # Loaded power: each device's mean power over the loaded baseline stages
-    # that were marked (equal weight to each), applied from the first of them.
-    found_loaded, per_stage = [], []
-    for name in loaded_baseline_stages:
-        found, powers = power_in(name)
-        if found is None:
-            # Not fatal: these stages are only marked once the server is up.
-            warnings.append(warning("no_loaded_baseline_stage", f"no stage named {name!r} for a "
-                                    "loaded baseline", stage=name))
-        else:
-            found_loaded.append(found)
-            per_stage.append(powers)
-    if loaded_baseline_stages and not found_loaded:
-        warnings.append(warning("no_loaded_baseline", "no loaded baseline stage was marked, so no "
-                                "loaded and active energy"))
-    if found_loaded:
-        keys = set.intersection(*(set(p) for p in per_stage))
-        loaded = {k: sum(p[k] for p in per_stage) / len(per_stage) for k in keys}
-        average = dict(sorted(loaded.items()))
-        for kind, tot in found_loaded[0]["totals"].items():
-            if all(k in loaded for k in tot["devices"]):
-                average[kind] = sum(loaded[k] for k in tot["devices"])
-        baseline_power["loaded_average"] = average
-        if len(found_loaded) > 1:
-            first, last = per_stage[0], per_stage[-1]
-            for k in sorted(keys):
-                if first[k] > 0 and abs(last[k] - first[k]) / first[k] > LOADED_BASELINES_DIFFER:
-                    warnings.append(warning(
-                        "loaded_baselines_differ", f"{k}: loaded power was {first[k]:.1f} W in "
-                        f"{found_loaded[0]['name']!r} but {last[k]:.1f} W in "
-                        f"{found_loaded[-1]['name']!r}, more than "
-                        f"{100 * LOADED_BASELINES_DIFFER:.0f}% apart", device=k))
-        first_start = min(f["start"] for f in found_loaded)
+    # Loaded power: each device's power in the loaded baseline stage, applied
+    # from that stage on.
+    loaded_found = None
+    if loaded_baseline_stage is not None:
+        loaded_found, loaded = power_in(loaded_baseline_stage)
+        if loaded_found is None:
+            # Not fatal: the stage is only marked once the server is up.
+            loaded = {}
+            warnings.append(warning("no_loaded_baseline_stage", f"no stage named "
+                                    f"{loaded_baseline_stage!r} for the loaded baseline, so no "
+                                    "loaded and active energy", stage=loaded_baseline_stage))
+    if loaded_found is not None:
         for s in stage_out:
-            if s["start"] < first_start:
+            if s["start"] < loaded_found["start"]:
                 continue  # before the server was loaded and waiting
             for key, d in s["devices"].items():
                 if key in loaded and key in idle and "energy_j" in d:
@@ -648,6 +628,15 @@ def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optiona
                 tot["loaded_energy_j"] = sum(loaded[k] - idle[k] for k in keys) * s["duration_s"]
                 tot["active_energy_j"] = (tot["energy_j"]
                                           - sum(loaded[k] for k in keys) * s["duration_s"])
+    # Other baselines: measured and reported, not used.
+    others = []
+    for name in other_baseline_stages or ():
+        found, _ = power_in(name)
+        if found is None:
+            warnings.append(warning("no_other_baseline_stage", f"no stage named {name!r} for "
+                                    "another baseline", stage=name))
+        else:
+            others.append(name)
 
     # The whole job: each kind's totals added up over the stages. Loaded and
     # active energy only exist from the loaded baseline on, so theirs add up those.
@@ -710,7 +699,8 @@ def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optiona
     return {"schema": SCHEMA, "source": parse_source(source), "node": node or None,
             "inputs": {"samples": files, "stages": relative(stages_path, base)},
             "idle_baseline_stage": idle_baseline_stage,
-            "loaded_baseline_stages": [f["name"] for f in found_loaded],
+            "loaded_baseline_stage": loaded_baseline_stage if loaded_found else None,
+            "other_baseline_stages": others,
             "baseline_settle_s": baseline_settle_s, "baseline_power_w": baseline_power,
             "totals": job, "timeline": timeline_out, "stages": stage_out, "devices": device_out,
             "warnings": warnings}
@@ -725,11 +715,13 @@ def main(argv=None) -> int:
     parser.add_argument("--idle-baseline-stage",
                         help="stage whose mean power is each device's idle power, giving every "
                              "stage its idle energy")
-    parser.add_argument("--loaded-baseline-stage", action="append", default=[],
-                        help="stage with the model loaded and the server waiting (repeat for "
-                             "before and after the benchmark): their average power splits "
-                             "the first of them and later stages into idle, loaded and active "
-                             "energy (needs --idle-baseline-stage)")
+    parser.add_argument("--loaded-baseline-stage",
+                        help="stage with the model loaded and the server waiting, before the "
+                             "benchmark: its power splits it and later stages into idle, loaded "
+                             "and active energy (needs --idle-baseline-stage)")
+    parser.add_argument("--other-baseline-stage", action="append", default=[],
+                        help="a further baseline stage (say, loaded again after the benchmark) "
+                             "whose power is reported in baseline_power_w but not used; repeatable")
     parser.add_argument("--source", help="where the gpu_metrics code came from (the job's "
                                           "GitHub archive URL), recorded in the summary")
     parser.add_argument("--node", help="the machine the run was on, recorded in the summary")
@@ -749,7 +741,8 @@ def main(argv=None) -> int:
                            args.loaded_baseline_stage,
                            args.source, args.node, base_dir=Path(args.out).parent,
                            timeline_path=args.timeline, timeline_step_s=args.timeline_step,
-                           active_stage=args.active_stage, baseline_settle_s=args.baseline_settle)
+                           active_stage=args.active_stage, baseline_settle_s=args.baseline_settle,
+                           other_baseline_stages=args.other_baseline_stage)
         Path(args.out).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     except Exception as e:
         print(f"[gpu_metrics.summary] {type(e).__name__}: {e}", file=sys.stderr)

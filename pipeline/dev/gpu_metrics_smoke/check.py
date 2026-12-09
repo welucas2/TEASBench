@@ -2,7 +2,7 @@
 """Check a smoke-test run's GPU metrics, and say what worked and what did not.
 
     python3 check.py RUN_DIR            # a run directory copied off the PVC
-    python3 check.py gpu_summary.json   # or just the summary from the results repo
+    python3 check.py hardware_metrics_detailed.json   # or just the detailed summary
     python3 check.py RUN_DIR --gpu-backend mock   # a dry run with the mock backend
 
 Standard library only. Each line is PASS, WARN (worked, but worth a look) or
@@ -72,12 +72,12 @@ def check_sampler(run, name, expect_backend):
 GPU_BACKEND = "nvml"
 
 
-def check_energy_metrics(run, job):
-    """energy_metrics.json is there, its benchmark's energy breakdown and time
+def check_hardware_metrics(run, job):
+    """hardware_metrics.json is there, its benchmark's energy breakdown and time
     split add up, and it has energy per token."""
-    em = load_json(run / "energy_metrics.json")
+    em = load_json(run / "hardware_metrics.json")
     if em is None:
-        report("FAIL", "energy_metrics.json", "missing or unreadable")
+        report("FAIL", "hardware_metrics.json", "missing or unreadable")
         return
     bench = (em.get("stages") or {}).get("benchmark") or {}
     problems = []
@@ -98,73 +98,73 @@ def check_energy_metrics(run, job):
     detail = (f"active {bench.get('active_energy_per_token_j')} J/token, "
               f"{bench.get('active_energy_per_output_token_j')} J/output token, "
               f"active period {(times or {}).get('active')} s of {bench.get('duration_s')} s")
-    report("WARN" if problems else "PASS", "energy_metrics.json",
+    report("WARN" if problems else "PASS", "hardware_metrics.json",
            "; ".join(problems) + f" ({detail})" if problems else detail)
 
 
 def check_timeline(run, summary, job):
-    """gpu_timeline.csv is there, has rows, and its intervals add up to the
+    """gpu_power_timeline.csv is there, has rows, and its intervals add up to the
     job's GPU energy."""
     info = summary.get("timeline")
     if not info:
-        report("FAIL", "gpu_timeline.csv", "the summary records no timeline")
+        report("FAIL", "gpu_power_timeline.csv", "the summary records no timeline")
         return
     path = run / info["file"]
     try:
         with open(path, newline="") as f:
             rows = list(csv.DictReader(f))
     except OSError as e:
-        report("FAIL", "gpu_timeline.csv", f"unreadable: {e}")
+        report("FAIL", "gpu_power_timeline.csv", f"unreadable: {e}")
         return
     energies = [float(r["gpu_energy_j"]) for r in rows if r.get("gpu_energy_j")]
     detail = (f"{len(rows)} intervals of about {info['step_s']:g} s, "
               f"{path.stat().st_size / 1024:.0f} KB")
     if not rows or len(energies) < len(rows):
-        report("WARN", "gpu_timeline.csv", detail + f"; {len(rows) - len(energies)} without energy")
+        report("WARN", "gpu_power_timeline.csv", detail + f"; {len(rows) - len(energies)} without energy")
     elif job and abs(sum(energies) - job["energy_j"]) > 0.001 * job["energy_j"]:
-        report("FAIL", "gpu_timeline.csv", detail + f"; adds up to {sum(energies):.0f} J, "
+        report("FAIL", "gpu_power_timeline.csv", detail + f"; adds up to {sum(energies):.0f} J, "
                f"not the job's {job['energy_j']:.0f} J")
     else:
-        report("PASS", "gpu_timeline.csv", detail + ", adding up to the job's energy")
+        report("PASS", "gpu_power_timeline.csv", detail + ", adding up to the job's energy")
 
 
 def main(target):
     target = Path(target)
     run = target if target.is_dir() else target.parent
-    summary = load_json(target if target.is_file() else run / "gpu_summary.json")
+    summary = load_json(target if target.is_file() else run / "hardware_metrics_detailed.json")
     gpu_meta = None
     print(f"Checking {target}\n")
 
     if target.is_dir():
-        log = run / "gpu_metrics.log"
+        log = run / "hardware_monitoring.log"
         if log.exists():
             bad = [l for l in log.read_text().splitlines()
                    if "could not" in l or "Traceback" in l or "failed" in l.lower()]
-            report("WARN" if bad else "PASS", "gpu_metrics.log", "; ".join(bad[:5]) or "no errors")
+            report("WARN" if bad else "PASS", "hardware_monitoring.log", "; ".join(bad[:5]) or "no errors")
         else:
-            report("FAIL", "gpu_metrics.log", "missing: the setup step did not run")
-        gpu_meta = check_sampler(run, "gpu_metrics", GPU_BACKEND)
-        check_sampler(run, "host_metrics", "host")
+            report("FAIL", "hardware_monitoring.log", "missing: the setup step did not run")
+        gpu_meta = check_sampler(run, "gpu_samples", GPU_BACKEND)
+        check_sampler(run, "host_samples", "host")
 
     if summary is None:
-        report("FAIL", "gpu_summary.json", "missing or unreadable: no summary was written")
+        report("FAIL", "hardware_metrics_detailed.json", "missing or unreadable: no summary was written")
         return
-    if summary.get("schema") != "teasbench.gpu_metrics_summary.v2":
-        report("FAIL", "gpu_summary.json", f"schema {summary.get('schema')}, not v2: re-run "
+    if summary.get("schema") != "teasbench.hardware_metrics_detailed.v1":
+        report("FAIL", "hardware_metrics_detailed.json", f"schema {summary.get('schema')}: re-run "
                "python3 -m gpu_metrics.summary on the run directory with this code")
         return
     source = summary.get("source") or {}
-    report("PASS" if source.get("commit") else "WARN", "gpu_summary.json",
-           f"schema v2, node {summary.get('node')}, gpu_metrics from "
+    report("PASS" if source.get("commit") else "WARN", "hardware_metrics_detailed.json",
+           f"schema v1, node {summary.get('node')}, gpu_metrics from "
            f"{source.get('repo')} at {str(source.get('commit'))[:12]}" if source.get("commit")
-           else "schema v2, but no source commit recorded")
+           else "schema v1, but no source commit recorded")
     job = (summary.get("totals") or {}).get("gpu")
     if job:
         report("PASS", "whole job: GPU energy", f"{job['energy_j'] / 1000:.1f} kJ over "
                f"{job['duration_s']:.0f} s, {job['power_w']:.0f} W")
     check_timeline(run, summary, job)
     if target.is_dir():
-        check_energy_metrics(run, job)
+        check_hardware_metrics(run, job)
 
     stages = {s["name"]: s for s in summary.get("stages", [])}
     missing = [s for s in STAGES if s not in stages]
@@ -180,7 +180,8 @@ def main(target):
         pa = (bp.get("loaded_baseline_after") or {}).get("gpu")
         if pb and pa:
             change = (pa - pb) / pb
-            report("PASS" if abs(change) <= 0.05 else "WARN", "loaded power recovered after the benchmark",
+            # For information: the summary splits against the before pause only.
+            report("PASS" if abs(change) <= 0.05 else "WARN", "loaded power after the benchmark",
                    f"{pb:.1f} W before, {pa:.1f} W after ({100 * change:+.1f}%)")
     if not (before or after):
         report("WARN", "loaded baseline stages", "none, so no loaded and active energy (loaded_baseline_seconds 0, "
