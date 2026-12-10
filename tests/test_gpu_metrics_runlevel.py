@@ -531,6 +531,29 @@ class SummaryTest(unittest.TestCase):
         self.assertTrue(any(w["code"] == "sampler_no_samples" and "no /proc/stat" in w["text"]
                             for w in r["warnings"]))
 
+    def test_a_killed_sampler_is_read_from_its_plain_file(self):
+        """Expected: a sampler killed without warning (SIGKILL) never compresses
+        its samples or records its end, so the .csv.gz the job asks for does
+        not exist; the summary reads the plain file its metadata names, skips
+        the cut-off last line, uses the readings up to the kill, and warns
+        that the sampler never finished.
+
+        Check: 300 W readings for 4 s in g.csv (no g.csv.gz), a half-written
+        last line, status still 'running', summarised as g.csv.gz."""
+        rows, _ = energy_rows(lambda t: 300.0, T0, T0 + 4)
+        plain = write_samples(self.dir / "g.csv", rows, ["energy_mj"],
+                              extra_meta={"status": "running"})
+        with open(plain, "a", encoding="utf-8") as f:
+            f.write(f"{T0 + 4.05:.3f},0")  # the kill came mid-line, before the energy
+        self.mark(("run", T0 + 1), (None, T0 + 3))
+        r = summary.summarise([self.dir / "g.csv.gz"], self.stages)
+        self.assertEqual(r["inputs"]["samples"][0]["path"], str(plain))
+        self.assertAlmostEqual(r["stages"][0]["totals"]["gpu"]["energy_j"], 600.0, delta=6.0)
+        codes = [w["code"] for w in r["warnings"]]
+        self.assertIn("sampler_unfinished", codes)
+        self.assertIn("samples_truncated", codes)
+        self.assertNotIn("sampler_no_samples", codes)
+
     def test_command_line_writes_a_summary_or_says_why_not(self):
         """Expected: the command line writes summary.json and exits 0; a missing
         idle stage is a one-line error with exit 1.

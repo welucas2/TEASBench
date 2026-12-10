@@ -261,12 +261,20 @@ def load_devices(paths: Sequence, base: Optional[Path] = None
     backends: Dict[str, str] = {}  # kind -> the one backend providing it
     files, warnings = [], []
     for path in paths:
-        fname = relative(path, base)
-        if not Path(path).exists():
+        path = Path(path)
+        if not path.exists():
             meta_path = meta_path_for(path)
             if not meta_path.exists():
                 raise ValueError(f"{path}: no such samples file, and no metadata beside it")
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            # A sampler asked for .csv.gz writes plain CSV and compresses it
+            # only when it stops; one killed without warning leaves the plain
+            # file, which its metadata still names. Read that instead.
+            plain = path.with_name(meta.get("samples_file") or path.name)
+            if plain != path and plain.exists():
+                path = plain
+        fname = relative(path, base)
+        if not path.exists():
             reasons = meta.get("error") or "; ".join(
                 f"{a.get('backend')}: {a.get('error')}" for a in meta.get("backend_attempts") or [])
             warnings.append(warning("sampler_no_samples", f"{fname}: the sampler wrote no samples "
@@ -295,6 +303,11 @@ def load_devices(paths: Sequence, base: Optional[Path] = None
             warnings.append(warning("sampler_failed",
                                     f"{fname}: the sampler ended with status {meta.get('status')!r}"
                                     + (f": {meta['error']}" if meta.get("error") else "")))
+        elif meta.get("status") == "running":
+            warnings.append(warning("sampler_unfinished",
+                                    f"{fname}: the sampler never recorded its end (status "
+                                    "'running'), so it was killed or is still running; its "
+                                    "readings up to then are used"))
         elif meta.get("error"):
             warnings.append(warning("sampler_error", f"{fname}: {meta['error']}"))
         if backends.setdefault(kind_of(backend), backend) != backend:

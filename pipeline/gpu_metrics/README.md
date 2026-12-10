@@ -169,7 +169,13 @@ that device for the whole run.
   `gap_count`).
 
 During a run its status is `running`. Afterwards it is `stopped`, `failed`
-or `unavailable`.
+or `unavailable`. A sampler asked for `.csv.gz` writes plain CSV and
+compresses it when it stops. One killed without warning (SIGKILL, or the pod
+dying) therefore leaves the plain `.csv`, perhaps with a cut-off last line,
+and metadata still saying `running`. The summary, given the `.csv.gz` path,
+reads that plain file instead, skips the cut-off line and warns
+(`sampler_unfinished`, `samples_truncated`). A stage that ran past the kill
+has readings for only part of it, so no energy, and a `low_coverage` warning.
 
 `samples.load_samples(path)` reads both files back.
 
@@ -368,7 +374,7 @@ warnings[]:        code, stage, device, text
   the run directory); `metric_sources` gives the backend call behind it, so a
   reader can tell what each number means on each vendor's hardware.
 - Warning codes: `sampler_no_samples`, `samples_truncated`, `sampler_failed`,
-  `sampler_error`, `no_end_mark`, `empty_stage`, `may_have_missed_wraps`,
+  `sampler_unfinished`, `sampler_error`, `no_end_mark`, `empty_stage`, `may_have_missed_wraps`,
   `low_coverage`, `no_loaded_baseline_stage`, `no_other_baseline_stage`,
   `health_changed`,
   `processes_at_start`, `timeline_gaps`, `no_active_stage`, `no_active_period`.
@@ -480,9 +486,10 @@ are as good as the summary's.
   the same transfers.
 - Loaded power is not quite flat: on one H100 it stepped from 120 W to 125 W
   partway through a 30 s loaded pause, with no change in clocks, temperatures
-  or traffic. Averaging the pauses before and after the benchmark evens this
-  out; such a step leaves about 4% uncertainty in the active energy of a 20 s
-  benchmark.
+  or traffic. Loaded energy is taken from the pause before the benchmark
+  only; the pause after is reported in `baseline_power_w` so post-processing
+  can compare the two. Such a step leaves about 4% uncertainty in the active
+  energy of a 20 s benchmark.
 - Idle power differs between GPUs of the same model (71, 72 and 77 W on three
   H100s), so compare idle energy between runs with care; active energy is
   the comparable figure.

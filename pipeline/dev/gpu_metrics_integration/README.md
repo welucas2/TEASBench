@@ -219,9 +219,23 @@ as usual.
 |---|---|---|
 | Server never starts | Give the server command a model path that does not exist | The summary has `environment_setup`, `idle_baseline` and `model_loading` only. `check.py` fails on the missing stages, which is expected here. No sampler is still running at the end. |
 | Client fails | Replace the client command with `false` | All seven stages are present, with a short benchmark stage. |
-| A sampler is killed | `kubectl exec <pod> -- pkill -9 -f "gpu_metrics --out"` during the benchmark | The summary is still written, says that sampler did not finish, and covers the stages up to the kill. |
+| A sampler is killed | Raise `--num-samples` to 200 for a wider window. About 40 s after the log says "Starting to run benchmark", kill the GPU sampler alone (command below) | `gpu_samples.csv` is left uncompressed, with its metadata still `running`. The summary is still written, reads that file, and warns `sampler_unfinished` (perhaps `samples_truncated` too). Stages that ended before the kill have GPU energy; the stage the kill fell in, and those after it, have none, with `low_coverage`. The host sampler stops as normal. |
 | Fetch fails | Generate with `gpu_metrics.repo` set to a repository that does not exist | `generate.py` succeeds. The log says the fetch failed. There are no GPU metrics files, and the benchmark runs as normal. |
 | Metrics off | Generate with `gpu_metrics.enabled: false` | No GPU metrics files, and the job behaves as before GPU metrics existed. |
+
+To kill only the GPU sampler, match command lines that start with it. A
+pattern such as `pkill -f "gpu_metrics --out"` would also match the job's own
+shell, whose command line is the whole script (`/bin/bash -c ...`). This needs
+no `pkill` in the image, and prints what it kills, which should be one line:
+
+```bash
+kubectl exec <pod> -- sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline 2>/dev/null); case "$c" in "python3 -m gpu_metrics --out "*) echo "killing ${p#/proc/}: $c"; kill -9 ${p#/proc/};; esac; done'
+```
+
+So that failed runs do not land beside real ones in the results repository,
+change `PUBLISH_SUBDIR` in each T5 job to, say,
+`dev/gpu-metrics-t5/<case>/$timestamp`; the sparse checkout and `git add`
+follow it.
 
 ## Recording results
 

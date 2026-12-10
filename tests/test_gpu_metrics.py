@@ -865,6 +865,55 @@ class CliCase(unittest.TestCase):
 
 class CommandLineTest(CliCase):
 
+    def test_sigkill_leaves_samples_the_summary_still_reads(self):
+        """Expected: a sampler killed with SIGKILL, as asked for .csv.gz like
+        the job does, leaves plain CSV and metadata still 'running'; the
+        summary, given the .csv.gz path as gm_finish gives it, reads the plain
+        file and warns that the sampler never finished. A stage that ended
+        before the kill has its energy; the stage the kill fell in has
+        readings for only part of it, so no energy, with a coverage warning.
+
+        Check: the mock backend at 0.01 s; stage 'before' from once it is
+        running, stage 'during' 0.3 s later, SIGKILL 0.3 s after that, the
+        stages ended, then summarise."""
+        from gpu_metrics import stages, summary
+        gz = self.out.with_name(self.out.name + ".gz")
+        marks = self.out.with_name("job_stages.jsonl")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "gpu_metrics", "--backend", "mock",
+             "--out", str(gz), "--interval", "0.01"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if self.meta.exists() and json.loads(self.meta.read_text())["status"] == "running":
+                    break
+                time.sleep(0.02)
+            stages.mark(marks, "before")
+            time.sleep(0.3)
+            stages.mark(marks, "during")
+            time.sleep(0.3)
+            proc.kill()
+            proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        stages.mark(marks, None)
+        self.assertFalse(gz.exists())
+        self.assertTrue(self.out.exists())
+        self.assertEqual(json.loads(self.meta.read_text())["status"], "running")
+
+        r = summary.summarise([gz], marks)
+        self.assertEqual(Path(r["inputs"]["samples"][0]["path"]).name, self.out.name)
+        before, during = r["stages"]
+        self.assertGreater(before["totals"]["gpu"]["energy_j"], 0)
+        self.assertNotIn("energy_j", during["totals"].get("gpu", {}))
+        codes = [(w["code"], w["stage"]) for w in r["warnings"]]
+        self.assertIn(("sampler_unfinished", None), codes)
+        self.assertIn(("low_coverage", "during"), codes)
+        self.assertNotIn("sampler_no_samples", [c for c, _ in codes])
+
     def test_sigterm_takes_a_last_sample_and_records_the_run(self):
         """Expected: SIGTERM, which is how the pipeline will stop the sampler,
         ends it cleanly: exit 0, a last row per device taken after the signal,
