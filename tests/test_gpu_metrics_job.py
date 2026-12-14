@@ -158,7 +158,7 @@ class GpuMetricsSetupTest(unittest.TestCase):
         self.assertIn("--idle-baseline-stage idle_baseline \\", full)
         self.assertIn("--loaded-baseline-stage loaded_baseline_before "
                       "--other-baseline-stage loaded_baseline_after \\", full)
-        self.assertIn("--active-stage benchmark", full)
+        self.assertNotIn("--active-stage", full)  # no active period since v2
         self.assertIn('--source "$GM_SOURCE" --node "${k8s_node_name:-}"', full)
         self.assertIn('--timeline "$RUN_DIR/gpu_power_timeline.csv" --timeline-step 5', full)
         fast = template.gpu_metrics_setup({"gpu_metrics": {**ON["gpu_metrics"], "timeline_s": 2.5}})
@@ -251,7 +251,7 @@ class GpuMetricsJobTest(unittest.TestCase):
                               "server_shutdown"])
             for stage in summary["stages"]:
                 self.assertIn("gpu", stage["totals"], stage["name"])
-            self.assertEqual(summary["schema"], "teasbench.hardware_metrics_detailed.v1")
+            self.assertEqual(summary["schema"], "teasbench.hardware_metrics_detailed.v2")
             self.assertEqual(summary["source"]["url"], f"file://{tarball}")
             self.assertEqual(summary["timeline"]["file"], "gpu_power_timeline.csv")
             self.assertGreater(summary["timeline"]["rows"], 0)

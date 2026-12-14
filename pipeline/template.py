@@ -716,7 +716,6 @@ def gpu_metrics_setup(site: dict) -> str:
         *baselines,
         '        --source "$GM_SOURCE" --node "${k8s_node_name:-}" \\',
         f'        --timeline "$RUN_DIR/gpu_power_timeline.csv" --timeline-step {timeline_s:g} \\',
-        '        --active-stage benchmark \\',
         '        --out "$RUN_DIR/hardware_metrics_detailed.json" >> $GM_LOG 2>&1 \\',
         '        || echo "[gpu_metrics] no summary; see hardware_monitoring.log"',
         "}",

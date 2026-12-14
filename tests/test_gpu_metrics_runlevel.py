@@ -275,36 +275,51 @@ class SummaryTest(unittest.TestCase):
         self.mark(("idle", T0), ("ready", T0 + 2), ("benchmark", T0 + 10), (None, T0 + 19))
         return self.dir / "g.csv"
 
-    def test_active_period_is_when_the_gpu_was_busy(self):
-        """Expected: the benchmark's active period runs from the reading before
-        the first busy one to the last busy one; over it the GPU's energy,
-        mean power, highest one-second power, busy share, capped share and
-        mean activity are given; a stage with no busy reading has none, with
-        a warning.
+    def test_stage_figures_are_averages_over_the_whole_stage(self):
+        """Expected: each stage's GPU totals give its peak power over any one
+        second and, over the whole stage (no search for when the GPU was
+        busy), each activity reading's time-weighted mean and the share of
+        the stage the clocks were held down; readings no GPU reports are
+        null. With two GPUs, peak power adds them and the percentages average
+        them.
 
-        Check: a GPU busy at 300 W from 13 s to 17 s of a 10-19 s benchmark."""
+        Check: a GPU busy at 300 W (utilisation 80%, SM active 40%) for 4 s of
+        a 9 s benchmark; then a second GPU beside it, busy at 100 W with
+        utilisation 40% over the same 4 s."""
         samples = self.busy_run()
         r = summary.summarise([samples], self.stages, idle_baseline_stage="idle",
-                              loaded_baseline_stage="ready", active_stage="benchmark")
-        p = r["stages"][2]["active_period"]
-        self.assertAlmostEqual(p["start"], T0 + 13)
-        self.assertAlmostEqual(p["end"], T0 + 17)
-        self.assertAlmostEqual(p["energy_j"], 4 * 300.0, delta=1.0)
-        self.assertAlmostEqual(p["mean_power_w"], 300.0, delta=0.5)
-        self.assertAlmostEqual(p["peak_1s_power_w"], 300.0, delta=0.5)
-        self.assertAlmostEqual(p["gpu_busy_share"], 1.0)
-        self.assertEqual(p["power_capped_share"], 0.0)
-        self.assertIsNone(p["thermal_capped_share"])
-        self.assertEqual(p["mean_activity_pct"], {"gpu_util": 80.0, "sm_active": 40.0,
-                                                  "dram_bandwidth": None, "tensor_cores": None})
-        r = summary.summarise([samples], self.stages, active_stage="ready")
-        self.assertIsNone(r["stages"][1]["active_period"])
-        self.assertTrue(any(w["code"] == "no_active_period" for w in r["warnings"]))
+                              loaded_baseline_stage="ready")
+        idle, _, bench = (s["totals"]["gpu"] for s in r["stages"])
+        self.assertAlmostEqual(bench["peak_power_w"], 300.0, delta=0.5)
+        a = bench["gpu_activity"]
+        self.assertAlmostEqual(a["any_kernel_running_pct"], 80.0 * 4 / 9, places=6)
+        self.assertAlmostEqual(a["compute_units_busy_pct"], 40.0 * 4 / 9, places=6)
+        self.assertIsNone(a["tensor_cores_busy_pct"])
+        self.assertIsNone(a["memory_bandwidth_used_pct"])
+        self.assertEqual(bench["clocks_held_down"], {"by_power_limit_pct": 0.0,
+                                                     "by_thermal_limit_pct": None})
+        self.assertEqual(idle["gpu_activity"]["any_kernel_running_pct"], 0.0)
+        self.assertAlmostEqual(idle["peak_power_w"], 80.0, delta=0.5)
+        self.assertNotIn("active_period", r["stages"][2])
+
+        rows = []
+        for i in range(21):
+            busy = 13 < i <= 17
+            for gpu, w, util in ((0, 300.0, 80.0), (1, 100.0, 40.0)):
+                energy = sum((w if 13 < j <= 17 else 50.0) for j in range(1, i + 1)) * 1000.0
+                rows.append((T0 + i, gpu, {"energy_mj": round(energy),
+                                           "util_gpu_pct": util if busy else 0.0}))
+        two = write_samples(self.dir / "two.csv", rows, ["energy_mj", "util_gpu_pct"], interval=1.0)
+        bench = summary.summarise([two], self.stages)["stages"][2]["totals"]["gpu"]
+        self.assertAlmostEqual(bench["peak_power_w"], 400.0, delta=0.5)
+        self.assertAlmostEqual(bench["gpu_activity"]["any_kernel_running_pct"], 60.0 * 4 / 9,
+                               places=6)
 
     def test_hardware_metrics_selects_rounds_and_adds_up(self):
         """Expected: hardware_metrics.json takes each stage's duration, energy,
-        mean power and peak memory from the summary; the benchmark's energy
-        breakdown and time split add up exactly to its energy and duration
+        mean power and peak memory from the summary; the benchmark also gets
+        its peak power, GPU activity and clocks held down, rounded, and no
+        active period; its energy breakdown adds up exactly to its energy
         after rounding; energy per token, output token and request come from
         the active energy and MoE-CAP's counts; without counts they are null,
         with a warning.
@@ -314,17 +329,27 @@ class SummaryTest(unittest.TestCase):
         from gpu_metrics import hardware_metrics
         samples = self.busy_run()
         r = summary.summarise([samples], self.stages, idle_baseline_stage="idle",
-                              loaded_baseline_stage="ready", active_stage="benchmark")
+                              loaded_baseline_stage="ready")
         moe_cap = {"batch_token_profile": {"prefill_tokens": 1000, "decode_generated_tokens": 500},
                    "quality": {"completed": 10}}
         em = hardware_metrics.build(r, moe_cap)
-        self.assertEqual(em["schema"], "teasbench.hardware_metrics.v1")
+        self.assertEqual(em["schema"], "teasbench.hardware_metrics.v2")
         self.assertEqual(list(em["baseline_power_w"]), ["idle", "ready"])
         self.assertEqual(list(em["stages"]), ["idle", "ready", "benchmark"])
         b = em["stages"]["benchmark"]
         self.assertEqual(sum(b["energy_breakdown_j"].values()), b["energy_j"])
-        self.assertAlmostEqual(sum(b["time_s"].values()), b["duration_s"], places=6)
-        self.assertEqual(b["time_s"], {"before_active": 3.0, "active": 4.0, "after_active": 2.0})
+        self.assertEqual(list(b)[:6], ["duration_s", "energy_j", "mean_power_w", "peak_power_w",
+                                       "peak_memory_per_gpu_gb", "peak_memory_all_gpus_gb"])
+        self.assertEqual(b["peak_power_w"], 300.0)
+        self.assertEqual(b["gpu_activity"], {"any_kernel_running_pct": 35.6,
+                                             "compute_units_busy_pct": 17.8,
+                                             "tensor_cores_busy_pct": None,
+                                             "memory_bandwidth_used_pct": None})
+        self.assertEqual(b["clocks_held_down"], {"by_power_limit_pct": 0.0,
+                                                 "by_thermal_limit_pct": None})
+        self.assertNotIn("time_s", b)
+        self.assertNotIn("active_period", b)
+        self.assertNotIn("peak_power_w", em["stages"]["ready"])
         self.assertEqual((b["input_tokens"], b["output_tokens"], b["total_tokens"],
                           b["requests_completed"]), (1000, 500, 1500, 10))
         active = b["energy_breakdown_j"]["active"]

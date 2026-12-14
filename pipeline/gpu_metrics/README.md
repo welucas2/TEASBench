@@ -57,7 +57,6 @@ wait $GPU_PID $HOST_PID                        # the samplers always exit 0
 $M.summary --samples "$RUN_DIR/gpu_samples.csv.gz" --samples "$RUN_DIR/host_samples.csv.gz" \
     --stages "$RUN_DIR/job_stages.jsonl" --idle-baseline-stage idle_baseline \
     --loaded-baseline-stage loaded_baseline_before --other-baseline-stage loaded_baseline_after \
-    --active-stage benchmark \
     --timeline "$RUN_DIR/gpu_power_timeline.csv" --out "$RUN_DIR/hardware_metrics_detailed.json"
 $M.hardware_metrics --summary "$RUN_DIR/hardware_metrics_detailed.json" \
     --benchmark-metrics "$RUN_DIR/metrics.json" --out "$RUN_DIR/hardware_metrics.json"
@@ -303,14 +302,39 @@ be winding down. The powers used are recorded in `baseline_power_w`. They can
 differ slightly from the baseline stages' own `power_w`, which covers the
 whole stage.
 
-With `--active-stage STAGE` (the benchmark), that stage also gets its
-**active period**: from the reading before the first in which any GPU
-reported a kernel running (utilisation is an average over the second before
-each reading) to the last such reading. Over it the summary gives the GPUs'
-energy, mean power, highest power over any one second, the share of it they
-were busy, the share they were held down by power or thermal limits, and
-mean utilisation, SM activity, DRAM bandwidth and tensor-core activity. The
-time before and after it is waiting: the client starting, say.
+Every stage's GPU totals also give three figures over the whole stage, for
+all its GPUs together:
+
+- `peak_power_w`: the highest power over any one second. The stage is cut
+  into equal pieces of about a second, and each piece's power is the energy
+  counters' change over it, added over the GPUs.
+- `gpu_activity`: averages, each a percentage. Every activity reading is
+  already an average over the second before it; these are those readings'
+  time-weighted mean over the stage (each weighted by the time it covers,
+  trimmed at the stage's ends), then averaged over the GPUs. Null where no
+  GPU reports the reading (the last three need NVIDIA GPM: Hopper or newer).
+  - `any_kernel_running_pct`: share of the time at least one kernel was
+    running (NVML's "utilization"). Any kernel counts, however small, so it
+    says whether the GPU was doing anything, not how much of it was in use.
+  - `compute_units_busy_pct`: share of the compute units (SMs on NVIDIA)
+    with work: how much of the GPU's compute was in use.
+  - `tensor_cores_busy_pct`: share of the time the tensor cores were busy,
+    averaged over the SMs.
+  - `memory_bandwidth_used_pct`: device memory bandwidth used, as a share of
+    the GPU's peak.
+- `clocks_held_down`: `by_power_limit_pct` and `by_thermal_limit_pct`, the
+  share of the stage the power or thermal policy held the clocks below their
+  maximum (from NVML's running totals of that time, so exact, not sampled),
+  averaged over the GPUs. Above zero, the results reflect the limit, not the
+  model.
+
+These are plain averages over the stage's bounds, which the job's stage marks
+set. The summary does not look for when within a stage the GPUs were working:
+a benchmark stage includes the client starting up, which costs time and
+loaded power on every run. Anyone who wants the busy part alone can find it
+in the raw samples (`util_gpu_pct` every second on every NVIDIA GPU, GPM on
+Hopper and newer) with whatever rule suits their question.
+
 Each device's configuration, health counters and processes are copied over,
 with warnings for changed health counters, processes already on a GPU when
 sampling began, poor coverage, and samplers that failed.
@@ -322,9 +346,12 @@ takes each metric from the one that polled it most often.
 
 `hardware_metrics_detailed.json` is the full summary, kept on the PVC with the
 raw samples (it is not published: `hardware_metrics.json` is). Its schema is
-`teasbench.hardware_metrics_detailed.v1`, fixed from the feature freeze
-(December 2026) so that summaries stay comparable. Fields may be added under
-v1. Renaming or removing a field, or changing what one means, needs v2.
+`teasbench.hardware_metrics_detailed.v2`. Fields may be added under v2.
+Renaming or removing a field, or changing what one means, needs v3. v1, from
+the feature freeze (December 2026) and in the first integration runs, also
+gave the benchmark an active period (from the first to the last reading with
+a kernel running) with averages over it; v2 drops it for the whole-stage
+figures in every stage's GPU totals.
 Before the files were renamed, smoke tests wrote it as `gpu_summary.json`,
 schema `teasbench.gpu_metrics_summary`: v1 used backend-named keys and a
 static/dynamic/held split; v2 (the 7 December smoke runs) split against the
@@ -344,10 +371,10 @@ stages[]: name, start, end (Unix seconds), duration_s
   totals.<kind>:   energy_j, energy_j_bounds, power_w, backend, devices[],
                    idle_energy_j                    (with --idle-baseline-stage)
                    loaded_energy_j, active_energy_j (with --loaded-baseline-stage, from it on)
-  active_period:   start, end, duration_s, energy_j, mean_power_w, peak_1s_power_w,
-                   gpu_busy_share, power_capped_share, thermal_capped_share,
-                   mean_activity_pct {gpu_util, sm_active, dram_bandwidth, tensor_cores}
-                                                    (the --active-stage only; null if never busy)
+                   gpu only: peak_power_w,
+                   gpu_activity {any_kernel_running_pct, compute_units_busy_pct,
+                                 tensor_cores_busy_pct, memory_bandwidth_used_pct},
+                   clocks_held_down {by_power_limit_pct, by_thermal_limit_pct}
   devices.<key>:   energy_j, energy_j_bounds, power_w, coverage, the same three splits,
                    and metrics.<name>:
                      gauges   mean, min, max
@@ -377,7 +404,7 @@ warnings[]:        code, stage, device, text
   `sampler_unfinished`, `sampler_error`, `no_end_mark`, `empty_stage`, `may_have_missed_wraps`,
   `low_coverage`, `no_loaded_baseline_stage`, `no_other_baseline_stage`,
   `health_changed`,
-  `processes_at_start`, `timeline_gaps`, `no_active_stage`, `no_active_period`.
+  `processes_at_start`, `timeline_gaps`.
 - Stage names in the EIDF MoE job are `environment_setup`, `idle_baseline`,
   `model_loading`, `loaded_baseline_before`, `benchmark`,
   `loaded_baseline_after` and `server_shutdown` ("Stages and their names"
@@ -386,16 +413,19 @@ warnings[]:        code, stage, device, text
 
 ### hardware_metrics.json
 
-Schema `teasbench.hardware_metrics.v1`. The short account of what the hardware did
+Schema `teasbench.hardware_metrics.v2`. The short account of what the hardware did
 in a run, about 2 KB, published to the results repo beside MoE-CAP's
-`metrics.json` (which covers the model's performance and quality). Before the
-files were renamed it was `energy_metrics.json`: schema v1, in the 7 December
-smoke runs, used the average of the two loaded pauses; v2 is this format under
-its old name. It is a selection from
+`metrics.json` (which covers the model's performance and quality). v1, in the
+first integration runs (T1 and T4, 10 December 2026), gave the benchmark
+`time_s` and `active_period` (averages over the part with a kernel running)
+in place of v2's `peak_power_w`, `gpu_activity` and `clocks_held_down` over
+the whole stage. Before the files were renamed it was `energy_metrics.json`:
+schema v1, in the 7 December smoke runs, used the average of the two loaded
+pauses; v2 is the later v1 format under its old name. It is a selection from
 `hardware_metrics_detailed.json`, rounded for reading, plus MoE-CAP's token counts for
 energy per token: every figure in it can be traced to one in the summary.
 Rounding never breaks a sum: the active part of the energy breakdown is the
-rounded total less the other two parts, and likewise for the time split.
+rounded total less the other two parts.
 
 **Stages and their names.** Every word means one thing: *idle* is the GPU
 powered on with nothing loaded on it; *loaded* is the model loaded on the GPU
@@ -430,19 +460,17 @@ added up; shares and activity averaged over the GPUs).
 | `stages.<stage>.duration_s` | how long the stage lasted |
 | `stages.<stage>.energy_j` | the GPUs' energy over the stage |
 | `stages.<stage>.mean_power_w` | that energy over the stage's duration |
+| `benchmark.peak_power_w` | the highest power over any one second of the benchmark, from the energy counter |
 | `stages.<stage>.peak_memory_per_gpu_gb` | the most memory any one GPU had allocated in the stage: compare with `gpus.memory_per_gpu_gb`. Mostly the engine's reservation (weights and KV cache pool), not what the model needs |
 | `stages.<stage>.peak_memory_all_gpus_gb` | each GPU's peak allocation in the stage, added up (the same as the above with one GPU) |
 | `benchmark.energy_breakdown_j.idle` | `baseline_power_w.idle_baseline` over the benchmark's duration: what the GPUs draw with nothing on them |
 | `benchmark.energy_breakdown_j.loaded` | `baseline_power_w.loaded_baseline_before` less idle power, over the benchmark's duration: the cost of keeping the model loaded |
 | `benchmark.energy_breakdown_j.active` | the rest: the energy of serving the requests. The three add up to `benchmark.energy_j` |
-| `benchmark.time_s.before_active` | waiting before the first busy reading (the client starting) |
-| `benchmark.time_s.active` | the active period: from the first to the last reading with the GPUs busy |
-| `benchmark.time_s.after_active` | waiting after the last busy reading. The three add up to `benchmark.duration_s` |
-| `benchmark.active_period.mean_power_w` | mean power over the active period |
-| `benchmark.active_period.peak_1s_power_w` | the highest power over any one second of it |
-| `benchmark.active_period.gpu_busy_share` | share of it with a kernel running (averaged over GPUs) |
-| `benchmark.active_period.power_capped_share`, `thermal_capped_share` | share of it with clocks held down by the power or thermal limit; above zero, results reflect the limit, not the model |
-| `benchmark.active_period.mean_activity_pct` | over it, averaged over GPUs: `gpu_util` (a kernel running), `sm_active` (share of SMs busy), `dram_bandwidth` (share of peak memory bandwidth), `tensor_cores` (tensor cores busy). The last three need Hopper or newer, null otherwise |
+| `benchmark.gpu_activity.any_kernel_running_pct` | share of the benchmark with at least one kernel running. Any kernel counts, so this says whether the GPU was doing anything, not how much of it |
+| `benchmark.gpu_activity.compute_units_busy_pct` | share of the compute units (SMs) with work: how much of the GPU's compute was in use |
+| `benchmark.gpu_activity.tensor_cores_busy_pct` | share of the time the tensor cores were busy |
+| `benchmark.gpu_activity.memory_bandwidth_used_pct` | device memory bandwidth used, as a share of peak |
+| `benchmark.clocks_held_down.by_power_limit_pct`, `by_thermal_limit_pct` | share of the benchmark with the clocks held down by the power or thermal limit; above zero, results reflect the limit, not the model |
 | `benchmark.input_tokens`, `output_tokens`, `total_tokens`, `requests_completed` | from MoE-CAP's `metrics.json` (prefilled tokens, generated tokens, their sum, completed requests) |
 | `benchmark.active_energy_per_token_j`, `_per_output_token_j`, `_per_request_j` | active energy divided by each. From active energy only, so they do not depend on how long the job waited; to cost a deployment, add the loaded power over the time it is up |
 | `whole_job.duration_s`, `energy_j` | the whole job, every stage |

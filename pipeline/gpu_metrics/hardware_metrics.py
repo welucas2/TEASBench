@@ -10,9 +10,8 @@ metrics.json for energy per token. It computes nothing the summary has not:
 every figure here can be traced to one there. The fields are described in
 pipeline/gpu_metrics/README.md ("hardware_metrics.json").
 
-Rounding never breaks a sum: in each stage's energy breakdown the active part
-is the rounded total less the other rounded parts, and likewise for the
-benchmark's time.
+Rounding never breaks a sum: in the benchmark's energy breakdown the active
+part is the rounded total less the other rounded parts.
 """
 
 from __future__ import annotations
@@ -24,7 +23,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-SCHEMA = "teasbench.hardware_metrics.v1"  # was energy_metrics.v2
+SCHEMA = "teasbench.hardware_metrics.v2"  # v2: active period dropped
+DETAILED_SCHEMA = "teasbench.hardware_metrics_detailed.v2"
 BENCHMARK_STAGE = "benchmark"
 
 
@@ -86,12 +86,15 @@ def build(summary: dict, benchmark_metrics: Optional[dict] = None,
         # Each GPU's highest allocation in the stage: the highest of them, and
         # their sum (which may slightly overstate the combined peak if the GPUs
         # peaked at different moments; memory moves in steps, so rarely).
+        bench = s["name"] == benchmark_stage
         entry = {"duration_s": _round(s["duration_s"]), "energy_j": energy,
-                 "mean_power_w": _round(tot.get("power_w")),
-                 "peak_memory_per_gpu_gb": _round(max(mem) / 1e9) if mem else None,
-                 "peak_memory_all_gpus_gb": _round(sum(mem) / 1e9) if mem else None}
-        if s["name"] == benchmark_stage:
-            entry.update(_benchmark(s, tot, energy, benchmark_metrics, warnings))
+                 "mean_power_w": _round(tot.get("power_w"))}
+        if bench:
+            entry["peak_power_w"] = _round(tot.get("peak_power_w"))
+        entry["peak_memory_per_gpu_gb"] = _round(max(mem) / 1e9) if mem else None
+        entry["peak_memory_all_gpus_gb"] = _round(sum(mem) / 1e9) if mem else None
+        if bench:
+            entry.update(_benchmark(tot, energy, benchmark_metrics, warnings))
         out["stages"][s["name"]] = entry
 
     job = ((summary.get("totals") or {}).get("gpu")) or {}
@@ -111,8 +114,13 @@ def build(summary: dict, benchmark_metrics: Optional[dict] = None,
     return out
 
 
-def _benchmark(s, tot, energy, benchmark_metrics, warnings) -> dict:
-    entry = {}
+def _benchmark(tot, energy, benchmark_metrics, warnings) -> dict:
+    # Averages over the whole stage, all GPUs together (the summary's
+    # stage_gpu_figures); null where no GPU reports the reading.
+    entry = {"gpu_activity": {k: _round(v) for k, v in (tot.get("gpu_activity") or {}).items()}
+             or None,
+             "clocks_held_down": {k: _round(v) for k, v in
+                                  (tot.get("clocks_held_down") or {}).items()} or None}
     if all(k in tot for k in ("idle_energy_j", "loaded_energy_j", "active_energy_j")):
         idle, loaded = round(tot["idle_energy_j"]), round(tot["loaded_energy_j"])
         entry["energy_breakdown_j"] = {"idle": idle, "loaded": loaded,
@@ -121,26 +129,6 @@ def _benchmark(s, tot, energy, benchmark_metrics, warnings) -> dict:
     else:
         entry["energy_breakdown_j"] = None
         active = None
-
-    period = s.get("active_period")
-    if period:
-        total = _round(s["duration_s"])
-        before = _round(period["start"] - s["start"])
-        during = _round(period["duration_s"])
-        entry["time_s"] = {"before_active": before, "active": during,
-                           "after_active": max(0.0, _round(total - before - during))}
-        entry["active_period"] = {
-            "mean_power_w": _round(period.get("mean_power_w")),
-            "peak_1s_power_w": _round(period.get("peak_1s_power_w")),
-            "gpu_busy_share": _round(period.get("gpu_busy_share"), 2),
-            "power_capped_share": _round(period.get("power_capped_share"), 2),
-            "thermal_capped_share": _round(period.get("thermal_capped_share"), 2),
-            "mean_activity_pct": {k: _round(v) for k, v in
-                                  (period.get("mean_activity_pct") or {}).items()},
-        }
-    else:
-        entry["time_s"] = None
-        entry["active_period"] = None
 
     tokens = _tokens(benchmark_metrics)
     if tokens is None:
@@ -169,9 +157,9 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         summary = json.loads(Path(args.summary).read_text(encoding="utf-8"))
-        if summary.get("schema") != "teasbench.hardware_metrics_detailed.v1":
+        if summary.get("schema") != DETAILED_SCHEMA:
             raise ValueError(f"{args.summary}: schema {summary.get('schema')!r}, not "
-                             "teasbench.hardware_metrics_detailed.v1")
+                             f"{DETAILED_SCHEMA}")
         metrics = None
         if args.benchmark_metrics and Path(args.benchmark_metrics).exists():
             metrics = json.loads(Path(args.benchmark_metrics).read_text(encoding="utf-8"))

@@ -40,21 +40,20 @@ it could affect.
 Frozen with it:
 
 - **The output formats.** `hardware_metrics.json` (schema
-  `teasbench.hardware_metrics.v1`) and `hardware_metrics_detailed.json`
-  (`teasbench.hardware_metrics_detailed.v1`), as written down in
+  `teasbench.hardware_metrics.v2`) and `hardware_metrics_detailed.json`
+  (`teasbench.hardware_metrics_detailed.v2`), as written down in
   `pipeline/gpu_metrics/README.md`. Fields may be added; renaming or removing
-  one, or changing what it means, needs a new version.
+  one, or changing what it means, needs a new version. The freeze began at
+  v1; T1 and T4 led to v2, which drops the active period (see below).
 - **The stages.** The EIDF MoE job marks `environment_setup`, `idle_baseline`,
   `model_loading`, `loaded_baseline_before`, `benchmark`,
   `loaded_baseline_after` and `server_shutdown`, with 30 s idle and loaded
   pauses; baseline powers leave out each pause's first 5 s. Loaded power is
   the pause before the benchmark; the one after is reported for comparison
   in post-processing, not used.
-- **The published files.** `hardware_metrics.json` (schema
-  `teasbench.hardware_metrics.v1`) and `gpu_power_timeline.csv`. The detailed
-  summary, `hardware_metrics_detailed.json` (schema
-  `teasbench.hardware_metrics_detailed.v1`), stays on the PVC with the raw
-  samples.
+- **The published files.** `hardware_metrics.json` and
+  `gpu_power_timeline.csv`. The detailed summary,
+  `hardware_metrics_detailed.json`, stays on the PVC with the raw samples.
 - **The way the job gets the code.** The job fetches `pipeline/gpu_metrics` from
   GitHub, as the archive of the commit it was generated from. That commit
   must be pushed before the job runs (see below).
@@ -122,7 +121,7 @@ Out of scope for this freeze, each to be picked up separately:
 | Question | Decision |
 |---|---|
 | The output files and formats | Gone through point by point. Stages are named for what happens in them (`environment_setup`, `idle_baseline`, `model_loading`, `loaded_baseline_before`, `benchmark`, `loaded_baseline_after`, `server_shutdown`); the energy split is idle + loaded + active, against the loaded pause before the benchmark (the one after is reported, not used). Keys are vendor-neutral (`totals.gpu`, `gpu0`, `host`). Files are named for what they hold: `hardware_metrics.json` (the headline, published), `gpu_power_timeline.csv` (published), `hardware_metrics_detailed.json` (the full summary, PVC only), `gpu_samples`/`host_samples` (raw), `job_stages.jsonl`, `hardware_monitoring.log`. |
-| Waiting inside the benchmark stage (about 8 s before the first busy reading) | No change to the stage. That time counts as idle and loaded energy, so active energy measures the work alone; `hardware_metrics.json` splits the benchmark's time into before, during and after its active period, and averages activity over the active period only. |
+| Waiting inside the benchmark stage (about 8 s before the first busy reading) | No change to the stage. That time counts as idle and loaded energy, so active energy measures the work alone. Since v2, power and activity figures are averages over the whole benchmark stage, waiting included; finding the busy part is left to post-processing (see "After T1 and T4"). |
 | Loaded-baseline drift (120 W, then 125 W, in one loaded baseline) | The loaded baseline stays at 30 s. The repeat test (T4) measures the drift, and the length is revisited then. Documented as a known limit (about 4% on active energy). |
 | GPM PCIe transmit 25 to 35% below the byte counter | GPM's PCIe and NVLink rates are dropped from the sampler; the byte and NVLink counters give the same transfers. |
 | Process names empty in the pod | Expected, since NVML reports host PIDs. Documented; PIDs and memory are right. |
@@ -133,6 +132,38 @@ Out of scope for this freeze, each to be picked up separately:
 | The timeline page (power, memory, activity and PCIe against the stages) | Left out of the repo: a one-off for discussion. |
 | If a job cannot fetch the GPU metrics package | The job runs without metrics, and logs why; `check.py` then fails that run, so it is noticed. |
 | Which repository jobs fetch from | The remote holding the commit, origin first, unless the site profile sets `gpu_metrics.repo`. |
+
+## After T1 and T4: the active period dropped (v2)
+
+T1 and T4 passed (10 December 2026; nine runs, every one passing
+`check.py`). The four H100 repeats' active energy agreed within 2.5%. They
+also showed that v1's active period, from the first to the last reading with
+a kernel running, was not repeatable: in three of the four runs a lone
+reading of 1 to 4% utilisation, about 5 s before the real work (a warm-up
+request, most likely), started it early. Those runs gave an active period of
+10 to 12 s against 6 s in the fourth, and averages over it differed by up to
+a factor of two (SM activity 16 to 19% against 31%), with the same energy.
+
+Deciding when within a stage the work lay is interpretation, better left to
+post-processing, which has the raw samples. So v2 drops the active period
+entirely and gives the benchmark (and, in the detailed summary, every stage)
+`peak_power_w`, `gpu_activity` and `clocks_held_down` over the whole stage.
+The energy breakdown and energy per token never depended on the active period
+and are unchanged. The T1 and T4 summaries were rebuilt from their samples
+with v2 to confirm it.
+
+Two other findings, neither needing a change:
+
+- **Loaded power steps up at the first request.** In every run, the loaded
+  pause after the benchmark drew more than the one before: about 4 to 5 W on
+  Hopper, 1 to 2 W on A100, flat within each pause. The step comes with the
+  first work in the benchmark and stays. Measured against the pause before,
+  it adds about 4% to the active energy of a 20-sample H100 run. Both pauses
+  are published, so post-processing can allow for it.
+- **One hot GPU.** The H100 on node gpu8-vm41 idled at 105 W and 55 °C, and
+  drew 179 W loaded at 71 °C, against about 70 W and 27 to 32 °C on every
+  other H100. Its active energy was in line with the others. Worth reporting
+  to EIDF as a possible cooling problem.
 
 ## Before starting
 

@@ -3,7 +3,7 @@
     python3 -m gpu_metrics.summary --samples gpu_samples.csv.gz [--samples host_samples.csv.gz] \\
         --stages stages.jsonl [--idle-baseline-stage idle_baseline \\
         [--loaded-baseline-stage loaded_baseline_before
-         [--other-baseline-stage loaded_baseline_after]]] [--active-stage benchmark] \\
+         [--other-baseline-stage loaded_baseline_after]]] \\
         [--timeline gpu_power_timeline.csv] [--source URL] [--node NAME] \\
         --out hardware_metrics_detailed.json
 
@@ -51,12 +51,14 @@ benchmark) is measured the same way and reported in baseline_power_w, but not
 used: whether it matches the loaded baseline, and what to make of it if not,
 is left to whoever reads the summary.
 
-With --active-stage STAGE (the benchmark), that stage also gets its active
-period: from the reading before the first one in which any GPU reported a
-kernel running, to the last such reading. The time before and after it is
-waiting (the client starting, say). Over the active period the summary gives
-mean and peak power, how much of it the GPUs were busy, how much of it they
-were held down by power or thermal limits, and mean activity.
+Every stage's GPU totals (totals.gpu) also give, over the whole stage and all
+its GPUs: the peak power over any one second; gpu_activity, the time-weighted
+means of the activity readings (any kernel running, compute units busy,
+tensor cores busy, memory bandwidth used; each a percentage, averaged over the
+GPUs, null where no GPU reports it); and clocks_held_down, the share of the
+stage the clocks were held down by the power or thermal policy. These are
+plain averages over the stage's bounds: when within a stage the GPUs were
+working is left to whoever reads the samples.
 
 Each device's configuration, health counters at the start and end of
 sampling, and the processes seen using it are copied from the sampler's
@@ -78,7 +80,7 @@ from . import stages as stages_mod
 from .metrics import CATALOGUE, COUNTER, FLAGS
 from .samples import load_samples, meta_path_for
 
-SCHEMA = "teasbench.hardware_metrics_detailed.v1"  # was gpu_metrics_summary.v3
+SCHEMA = "teasbench.hardware_metrics_detailed.v2"  # v2: active period dropped
 LOW_COVERAGE = 0.95
 # A baseline stage's power is measured after this long into it, leaving out
 # the stage before it (smeared across the boundary by up to a reading's
@@ -430,33 +432,30 @@ def timeline(devices: Dict[str, Device], stage_out: List[dict], step_s: float = 
     return columns, rows, complete
 
 
-ACTIVITY = {"gpu_util": "util_gpu_pct", "sm_active": "sm_active_pct",
-            "dram_bandwidth": "dram_bw_pct", "tensor_cores": "tensor_active_pct"}
+# The averages in gpu_activity: name in the summary -> samples column.
+ACTIVITY = {"any_kernel_running_pct": "util_gpu_pct",
+            "compute_units_busy_pct": "sm_active_pct",
+            "tensor_cores_busy_pct": "tensor_active_pct",
+            "memory_bandwidth_used_pct": "dram_bw_pct"}
+# The shares in clocks_held_down: name -> counter of nanoseconds held down.
+HELD_DOWN = {"by_power_limit_pct": "violation_power_ns",
+             "by_thermal_limit_pct": "violation_thermal_ns"}
 
 
-def active_period(devices: Dict[str, Device], stage: dict, counted: List[str]) -> Optional[dict]:
-    """The part of a stage in which the GPUs were working: from the reading
-    before the first in which any GPU reported a kernel running (utilisation
-    is an average over the time before each reading) to the last such reading.
-    None if no GPU reports utilisation, or none was busy. Over that period:
-    the counted GPUs' energy and mean power, their highest power over any one
-    second, the share of it they were busy and held down by power or thermal
-    limits, and their mean activity (each averaged over the GPUs)."""
-    gpus = [k for k, d in sorted(devices.items())
-            if kind_of(d.backend) == "gpu" and "util_gpu_pct" in d.series]
-    starts, ends = [], []
-    for k in gpus:
-        pts = devices[k].series["util_gpu_pct"].points
-        busy = [i for i, (t, v) in enumerate(pts) if stage["start"] < t <= stage["end"] and v > 0]
-        if busy:
-            before = pts[busy[0] - 1][0] if busy[0] > 0 else stage["start"]
-            starts.append(max(stage["start"], before))
-            ends.append(min(stage["end"], pts[busy[-1]][0]))
-    if not starts:
-        return None
-    a, b = min(starts), max(ends)
-    if b <= a:
-        return None
+def stage_gpu_figures(devices: Dict[str, Device], stage: dict, counted: List[str]) -> dict:
+    """Over the whole stage, for all its GPUs together:
+
+    - peak_power_w: the counted GPUs' highest power over any one second, from
+      their energy counters (the stage cut into equal pieces of about 1 s);
+    - gpu_activity: each activity reading's time-weighted mean over the
+      stage, averaged over the GPUs that report it (None if none does);
+    - clocks_held_down: the share of the stage each GPU's clocks were held
+      down by the power or the thermal policy, averaged over the GPUs.
+
+    Plain averages over the stage's own bounds: where in the stage the work
+    lay is left to whoever reads the samples."""
+    a, b = stage["start"], stage["end"]
+    gpus = [k for k, d in sorted(devices.items()) if kind_of(d.backend) == "gpu"]
 
     def energy(x, y):
         total = 0.0
@@ -472,37 +471,29 @@ def active_period(devices: Dict[str, Device], stage: dict, counted: List[str]) -
         values = [v for v in values if v is not None]
         return sum(values) / len(values) if values else None
 
-    out = {"start": a, "end": b, "duration_s": b - a}
-    e = energy(a, b) if counted else None
-    out["energy_j"] = e
-    out["mean_power_w"] = e / (b - a) if e is not None else None
-    n = max(1, round(b - a))
-    edges = [a + (b - a) * i / n for i in range(n)] + [b]
-    powers = [energy(x, y) for x, y in zip(edges, edges[1:])]
-    out["peak_1s_power_w"] = (max(p / ((b - a) / n) for p in powers)
-                              if powers and None not in powers else None)
+    peak = None
+    if counted:
+        n = max(1, round(b - a))
+        edges = [a + (b - a) * i / n for i in range(n)] + [b]
+        powers = [energy(x, y) for x, y in zip(edges, edges[1:])]
+        if powers and None not in powers:
+            peak = max(powers) / ((b - a) / n)
 
-    def busy_share(k):
-        segs = devices[k].series["util_gpu_pct"].segments(a, b)
-        covered = sum(y - x for x, y, _ in segs)
-        return sum(y - x for x, y, v in segs if v > 0) / covered if covered > 0 else None
-
-    def capped_share(k, name):
-        ser = devices[k].series.get(name)
-        got = ser.counter_delta(a, b) if ser is not None else "not read"
-        return None if isinstance(got, str) else got[0] / 1e9 / (b - a)
-
-    def activity(k, name):
-        ser = devices[k].series.get(name)
+    def activity(k, column):
+        ser = devices[k].series.get(column)
         stats = ser.gauge_stats(a, b) if ser is not None else None
         return stats["mean"] if stats else None
 
-    out["gpu_busy_share"] = mean_over_gpus(busy_share(k) for k in gpus)
-    out["power_capped_share"] = mean_over_gpus(capped_share(k, "violation_power_ns") for k in gpus)
-    out["thermal_capped_share"] = mean_over_gpus(capped_share(k, "violation_thermal_ns") for k in gpus)
-    out["mean_activity_pct"] = {label: mean_over_gpus(activity(k, name) for k in gpus)
-                                for label, name in ACTIVITY.items()}
-    return out
+    def held_down(k, column):
+        ser = devices[k].series.get(column)
+        got = ser.counter_delta(a, b) if ser is not None else "not read"
+        return None if isinstance(got, str) else 100.0 * got[0] / 1e9 / (b - a)
+
+    return {"peak_power_w": peak,
+            "gpu_activity": {label: mean_over_gpus(activity(k, col) for k in gpus)
+                             for label, col in ACTIVITY.items()},
+            "clocks_held_down": {label: mean_over_gpus(held_down(k, col) for k in gpus)
+                                 for label, col in HELD_DOWN.items()}}
 
 
 def write_timeline(path, columns: List[str], rows: List[dict]) -> None:
@@ -523,7 +514,7 @@ def write_timeline(path, columns: List[str], rows: List[dict]) -> None:
 def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optional[str] = None,
               loaded_baseline_stage: Optional[str] = None, source: Optional[str] = None,
               node: Optional[str] = None, base_dir=None, timeline_path=None,
-              timeline_step_s: float = TIMELINE_STEP_S, active_stage: Optional[str] = None,
+              timeline_step_s: float = TIMELINE_STEP_S,
               baseline_settle_s: float = BASELINE_SETTLE_S,
               other_baseline_stages: Sequence[str] = ()) -> dict:
     """The summary (schema v2). base_dir, if given (the run directory), makes
@@ -574,6 +565,9 @@ def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optiona
                 tot["devices"].append(key)
         for tot in entry["totals"].values():
             tot["power_w"] = tot["energy_j"] / entry["duration_s"]
+        if "gpu" in entry["totals"]:
+            entry["totals"]["gpu"].update(
+                stage_gpu_figures(devices, entry, entry["totals"]["gpu"]["devices"]))
         stage_out.append(entry)
 
     baseline_power: Dict[str, dict] = {}
@@ -685,20 +679,6 @@ def summarise(samples_paths: Sequence, stages_path, idle_baseline_stage: Optiona
                                     "process(es) were already using it when sampling began",
                                     device=key))
 
-    if active_stage is not None:
-        found = [s for s in stage_out if s["name"] == active_stage]
-        if not found:
-            warnings.append(warning("no_active_stage", f"no stage named {active_stage!r} to find "
-                                    "the active period in"))
-        else:
-            counted = (found[0]["totals"].get("gpu") or {}).get("devices", [])
-            period = active_period(devices, found[0], counted)
-            found[0]["active_period"] = period
-            if period is None:
-                warnings.append(warning("no_active_period", f"stage {active_stage!r}: no GPU "
-                                        "reported a kernel running, so it has no active period",
-                                        stage=active_stage))
-
     timeline_out = None
     if timeline_path is not None:
         columns, rows, complete = timeline(devices, stage_out, timeline_step_s)
@@ -738,7 +718,6 @@ def main(argv=None) -> int:
     parser.add_argument("--source", help="where the gpu_metrics code came from (the job's "
                                           "GitHub archive URL), recorded in the summary")
     parser.add_argument("--node", help="the machine the run was on, recorded in the summary")
-    parser.add_argument("--active-stage", help="stage to find the active period in (the benchmark)")
     parser.add_argument("--baseline-settle", type=float, default=BASELINE_SETTLE_S,
                         help="seconds at the start of each baseline stage left out of its power "
                              f"(default {BASELINE_SETTLE_S:g}; all of it if the stage is under twice this)")
@@ -754,7 +733,7 @@ def main(argv=None) -> int:
                            args.loaded_baseline_stage,
                            args.source, args.node, base_dir=Path(args.out).parent,
                            timeline_path=args.timeline, timeline_step_s=args.timeline_step,
-                           active_stage=args.active_stage, baseline_settle_s=args.baseline_settle,
+                           baseline_settle_s=args.baseline_settle,
                            other_baseline_stages=args.other_baseline_stage)
         Path(args.out).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     except Exception as e:

@@ -73,31 +73,39 @@ GPU_BACKEND = "nvml"
 
 
 def check_hardware_metrics(run, job):
-    """hardware_metrics.json is there, its benchmark's energy breakdown and time
-    split add up, and it has energy per token."""
+    """hardware_metrics.json is there with schema v2, its benchmark's energy
+    breakdown adds up, its peak power is at least its mean, it has GPU
+    activity (any kernel running above zero) and energy per token."""
     em = load_json(run / "hardware_metrics.json")
     if em is None:
         report("FAIL", "hardware_metrics.json", "missing or unreadable")
         return
     bench = (em.get("stages") or {}).get("benchmark") or {}
     problems = []
+    if em.get("schema") != "teasbench.hardware_metrics.v2":
+        problems.append(f"schema {em.get('schema')}, not teasbench.hardware_metrics.v2")
     parts = bench.get("energy_breakdown_j")
     if not parts:
         problems.append("no energy breakdown")
     elif sum(parts.values()) != bench.get("energy_j"):
         problems.append(f"breakdown {sum(parts.values())} J is not the benchmark's {bench.get('energy_j')} J")
-    times = bench.get("time_s")
-    if not times:
-        problems.append("no active period")
-    elif abs(sum(times.values()) - bench.get("duration_s", 0)) > 0.05:
-        problems.append(f"time split {sum(times.values()):.1f} s is not the benchmark's {bench.get('duration_s')} s")
+    peak, mean = bench.get("peak_power_w"), bench.get("mean_power_w")
+    if peak is None or mean is None or peak < mean:
+        problems.append(f"peak power {peak} W is not at least the mean {mean} W")
+    activity = bench.get("gpu_activity") or {}
+    kernel = activity.get("any_kernel_running_pct")
+    if not kernel:
+        problems.append(f"any_kernel_running_pct is {kernel}: no GPU activity in the benchmark")
+    if not bench.get("clocks_held_down"):
+        problems.append("no clocks_held_down")
     if bench.get("active_energy_per_token_j") is None:
         problems.append("no energy per token")
     if job and (em.get("whole_job") or {}).get("energy_j") != round(job["energy_j"]):
         problems.append("whole-job energy differs from the summary's")
     detail = (f"active {bench.get('active_energy_per_token_j')} J/token, "
               f"{bench.get('active_energy_per_output_token_j')} J/output token, "
-              f"active period {(times or {}).get('active')} s of {bench.get('duration_s')} s")
+              f"peak {peak} W, any kernel running {kernel}%, "
+              f"compute units busy {activity.get('compute_units_busy_pct')}%")
     report("WARN" if problems else "PASS", "hardware_metrics.json",
            "; ".join(problems) + f" ({detail})" if problems else detail)
 
@@ -149,15 +157,15 @@ def main(target):
     if summary is None:
         report("FAIL", "hardware_metrics_detailed.json", "missing or unreadable: no summary was written")
         return
-    if summary.get("schema") != "teasbench.hardware_metrics_detailed.v1":
+    if summary.get("schema") != "teasbench.hardware_metrics_detailed.v2":
         report("FAIL", "hardware_metrics_detailed.json", f"schema {summary.get('schema')}: re-run "
                "python3 -m gpu_metrics.summary on the run directory with this code")
         return
     source = summary.get("source") or {}
     report("PASS" if source.get("commit") else "WARN", "hardware_metrics_detailed.json",
-           f"schema v1, node {summary.get('node')}, gpu_metrics from "
+           f"schema v2, node {summary.get('node')}, gpu_metrics from "
            f"{source.get('repo')} at {str(source.get('commit'))[:12]}" if source.get("commit")
-           else "schema v1, but no source commit recorded")
+           else "schema v2, but no source commit recorded")
     job = (summary.get("totals") or {}).get("gpu")
     if job:
         report("PASS", "whole job: GPU energy", f"{job['energy_j'] / 1000:.1f} kJ over "
