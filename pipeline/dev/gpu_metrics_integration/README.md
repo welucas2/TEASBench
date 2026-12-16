@@ -165,6 +165,65 @@ Two other findings, neither needing a change:
   other H100. Its active energy was in line with the others. Worth reporting
   to EIDF as a possible cooling problem.
 
+## After T2: two GPUs
+
+T2 passed (14 December 2026; both runs from commit `a4edfab`, schema v2,
+38 of 38 `check.py` checks, no warnings, a clean log):
+
+| Run | Node | Idle W | Loaded W | Benchmark | Peak W | Active J | J per token | Kernel running / SMs busy |
+|---|---|---|---|---|---|---|---|---|
+| SGLang `20261214-1751` | gpu8-vm07 | 147 | 243 | 27 s, 10.6 kJ | 916 | 3966 | 0.154 | 21.0% / 12.3% |
+| vLLM `20261214-1753` | gpu8-vm39 | 199 | 296 | 25 s, 11.2 kJ | 980 | 3703 | 0.147 | 20.8% / 13.5% |
+
+Powers and energies are for both GPUs together.
+
+- **Totals are the sums of the GPUs.** In every stage of both runs,
+  `totals.gpu` energy equals `gpu0` plus `gpu1` to within 0.001 J, and the
+  timeline adds up to the job's energy.
+- **The v2 figures combine the GPUs as intended.** `peak_power_w`,
+  recomputed from the raw energy counters, gives the same 916.3 and 980.2 W:
+  the highest one-second power of both GPUs together. That is below the sum of
+  each GPU's highest instantaneous reading (953 and 1066 W), as a one-second
+  average should be. Each `gpu_activity` figure is the mean of the two GPUs'
+  (21.17% and 20.78% give 20.98%). Clocks were never held down.
+- **NVLink carries the tensor-parallel traffic.** The counters are zero in
+  every pause and read 5.0 and 7.2 GiB during loading, then 21.9 and 10.9 GiB
+  during the benchmark, the same in and out on each GPU.
+- **The GPUs share the work evenly.** The benchmark drew 190 and 198 W on the
+  two GPUs for SGLang, 218 and 225 W for vLLM.
+- **Sampling kept up.** No missed ticks and no gaps; coverage 100% in every
+  stage (99.7% at the least, in `server_shutdown`); read times 7.5 to 9.4 ms
+  per GPU.
+- **Loaded power stepped up again**, by 1.5 and 1.6% between the pauses
+  before and after the benchmark, as in T1.
+
+One finding, needing no change: the H100s on gpu8-vm39 idled at about 100 W
+each, against 72 to 74 W on gpu8-vm07 and about 70 W in T1, while cool (31 to
+35 °C). So this is not the hot GPU of gpu8-vm41, but a node that idles higher.
+The baselines absorb it: the two engines' active energies are within 7% of
+each other, despite 52 W between their idle powers.
+
+## After T5: the failure paths
+
+T5 passed (14 and 15 December 2026, from commit `a4edfab`). Every job reached
+its end and published.
+
+| Case | Run | What happened |
+|---|---|---|
+| Server never starts | `20261214-1857` | Three stages only, both samplers stopped cleanly |
+| Client fails | `20261214-1859` | Seven stages, a 0.04 s benchmark, no energy per token |
+| A sampler is killed | `20261215-1706` | Last GPU reading 4.3 s into the benchmark; energy up to the stage before it, none after; host sampler unaffected |
+| Fetch fails | `20261215-1712` | 404 logged, no other GPU metrics files, benchmark as normal |
+| Metrics off | `20261214-1901` | No GPU metrics files, benchmark as normal |
+
+The killed sampler showed one fault, now fixed: `whole_job` in
+`hardware_metrics.json` added up only the stages with energy (222.6 s of a
+388 s job) without saying so. Its energy, kWh and benchmark share are now null
+if any stage has no energy, and its duration and GPU hours always cover every
+stage. `hardware_metrics.json` was rebuilt from the saved detailed summaries
+of the T1, T2, T4 and T5 runs: only the killed-sampler run changed, so none
+needs rerunning.
+
 ## Before starting
 
 1. Commit and push the freeze, then pull it on the EIDF login node.
@@ -219,7 +278,10 @@ parallelism over 2 H100s, GSM8K with 64 samples, on vLLM and SGLang.
 
 `experiments/gpu-metrics-int-long.csv`: LongBench v1 with 256 samples on SGLang
 on an H100, and Arena-Hard with 256 samples on vLLM on an A100. Arena-Hard
-needs `OPENROUTER_API_KEY` for its judge.
+needs `OPENAI_API_KEY` for its judge (GPT-4.1), which the job takes from the
+`elm-openai-key-ap` secret. The client calls the judge before it exits, so the
+`benchmark` stage includes the judging, with the GPU loaded but idle: active
+energy leaves that time out, but mean power and `gpu_activity` are diluted by it.
 
 - No missed ticks and no gaps over the whole run.
 - The PCIe counters' wraps are undone, with no `may_have_missed_wraps`.
@@ -250,14 +312,34 @@ as usual.
 |---|---|---|
 | Server never starts | Give the server command a model path that does not exist | The summary has `environment_setup`, `idle_baseline` and `model_loading` only. `check.py` fails on the missing stages, which is expected here. No sampler is still running at the end. |
 | Client fails | Replace the client command with `false` | All seven stages are present, with a short benchmark stage. |
-| A sampler is killed | Raise `--num-samples` to 200 for a wider window. About 40 s after the log says "Starting to run benchmark", kill the GPU sampler alone (command below) | `gpu_samples.csv` is left uncompressed, with its metadata still `running`. The summary is still written, reads that file, and warns `sampler_unfinished` (perhaps `samples_truncated` too). Stages that ended before the kill have GPU energy; the stage the kill fell in, and those after it, have none, with `low_coverage`. The host sampler stops as normal. |
+| A sampler is killed | Raise `--num-samples` to 200 for a wider window, and add a line that kills the GPU sampler 5 s into the benchmark (below) | Both logs say `[t5] killing the GPU sampler`. `gpu_samples.csv` is left uncompressed, with its metadata still `running`. The summary is still written, reads that file, and warns `sampler_unfinished` (perhaps `samples_truncated` too). Stages that ended before the kill have GPU energy; the benchmark and the stages after it have none, with `low_coverage`, and the timeline warns `timeline_gaps`. The host sampler stops as normal. |
 | Fetch fails | Generate with `gpu_metrics.repo` set to a repository that does not exist | `generate.py` succeeds. The log says the fetch failed. There are no GPU metrics files, and the benchmark runs as normal. |
 | Metrics off | Generate with `gpu_metrics.enabled: false` | No GPU metrics files, and the job behaves as before GPU metrics existed. |
 
-To kill only the GPU sampler, match command lines that start with it. A
-pattern such as `pkill -f "gpu_metrics --out"` would also match the job's own
-shell, whose command line is the whole script (`/bin/bash -c ...`). This needs
-no `pkill` in the image, and prints what it kills, which should be one line:
+The job kills its own GPU sampler, so nobody has to time the kill by hand.
+Right after `gm_mark benchmark`, a line in the background waits 5 s and sends
+SIGKILL to the first PID in `GM_PIDS`. The job starts the GPU sampler
+directly, not through a wrapper, so that PID is the sampler itself. SIGKILL
+is the same whoever sends it, and `gm_finish`'s own kill and wait then find
+the process already gone, which is harmless. 5 s is well inside the
+benchmark, which lasted 21 to 23 s with 20 samples in T4. To make the job
+from the generated one (`$B`), run this in its directory:
+
+```bash
+sed -e 's|--num-samples 20 |--num-samples 200 |' -e 's|PUBLISH_SUBDIR="moe/eidf/[^$]*|PUBLISH_SUBDIR="dev/gpu-metrics-t5/c-killed/|' $B | awk '{print} /^ *gm_mark benchmark$/ {match($0, /^ */); print substr($0, 1, RLENGTH) "( sleep 5; p=${GM_PIDS%% *}; echo \"[t5] killing the GPU sampler, PID $p\" | tee -a $GM_LOG; kill -9 $p ) &"}' > t5-c-killed.yaml
+```
+
+`diff $B t5-c-killed.yaml` should show three changes: the added line, the
+number of samples and `PUBLISH_SUBDIR`. Before running it on EIDF, this was
+tried with the job's own `gm_*` functions against the mock backend: the job
+reached its end, no sampler was left running, and the summary came out as
+expected above.
+
+To kill the sampler by hand instead, match command lines that start with it.
+A pattern such as `pkill -f "gpu_metrics --out"` would also match the job's
+own shell, whose command line is the whole script (`/bin/bash -c ...`). This
+needs no `pkill` in the image, and prints what it kills, which should be one
+line:
 
 ```bash
 kubectl exec <pod> -- sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline 2>/dev/null); case "$c" in "python3 -m gpu_metrics --out "*) echo "killing ${p#/proc/}: $c"; kill -9 ${p#/proc/};; esac; done'

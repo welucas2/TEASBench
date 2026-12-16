@@ -100,13 +100,18 @@ def build(summary: dict, benchmark_metrics: Optional[dict] = None,
     job = ((summary.get("totals") or {}).get("gpu")) or {}
     bench = out["stages"].get(benchmark_stage) or {}
     if job:
+        # The summary's job totals add up the stages that have energy. If one
+        # has none (a sampler died, say), that is not the whole job's energy.
+        duration = sum(s["duration_s"] for s in summary["stages"])
+        whole = all(e["energy_j"] is not None for e in out["stages"].values())
+        energy = job["energy_j"] if whole else None
         out["whole_job"] = {
-            "duration_s": _round(job["duration_s"]),
-            "energy_j": round(job["energy_j"]),
-            "energy_kwh": _sig(job["energy_j"] / 3.6e6, 4),
-            "gpu_hours": _sig(job["duration_s"] * len(gpu_keys) / 3600, 3),
-            "benchmark_energy_share": (_round(bench["energy_j"] / job["energy_j"], 3)
-                                       if bench.get("energy_j") is not None and job["energy_j"]
+            "duration_s": _round(duration),
+            "energy_j": round(energy) if whole else None,
+            "energy_kwh": _sig(energy / 3.6e6, 4) if whole else None,
+            "gpu_hours": _sig(duration * len(gpu_keys) / 3600, 3),
+            "benchmark_energy_share": (_round(bench["energy_j"] / energy, 3)
+                                       if bench.get("energy_j") is not None and energy
                                        else None)}
     else:
         out["whole_job"] = None

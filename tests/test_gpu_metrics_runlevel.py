@@ -362,6 +362,33 @@ class SummaryTest(unittest.TestCase):
         self.assertIsNone(em["stages"]["benchmark"]["active_energy_per_token_j"])
         self.assertEqual(em["warnings"], ["no_token_counts"])
 
+    def test_hardware_metrics_gives_no_job_energy_when_a_stage_has_none(self):
+        """Expected: if any stage has no energy (the sampler died), the whole
+        job's energy, kWh and benchmark share are null, not the sum of the
+        stages that have some; its duration and GPU hours still cover every
+        stage; the stages before the sampler died keep their energy.
+
+        Check: readings at 300 W that stop 1 s into a 4 s benchmark, followed
+        by a 2 s shutdown, after a 2 s idle stage; then the same stages with
+        readings to the end."""
+        from gpu_metrics import hardware_metrics
+        self.mark(("idle", T0 + 1), ("benchmark", T0 + 3), ("shutdown", T0 + 7), (None, T0 + 9))
+        for last, whole in ((T0 + 4, False), (T0 + 10, True)):
+            rows, _ = energy_rows(lambda t: 300.0, T0, last)
+            samples = write_samples(self.dir / "g.csv", rows, ["energy_mj"])
+            em = hardware_metrics.build(summary.summarise([samples], self.stages))
+            job = em["whole_job"]
+            self.assertEqual(job["duration_s"], 8.0)
+            self.assertAlmostEqual(job["gpu_hours"], 8.0 / 3600, places=5)
+            self.assertAlmostEqual(em["stages"]["idle"]["energy_j"], 600, delta=6)
+            if whole:
+                self.assertAlmostEqual(job["energy_j"], 2400, delta=6)
+                self.assertAlmostEqual(job["benchmark_energy_share"], 0.5, places=2)
+            else:
+                self.assertIsNone(em["stages"]["benchmark"]["energy_j"])
+                self.assertEqual((job["energy_j"], job["energy_kwh"], job["benchmark_energy_share"]),
+                                 (None, None, None))
+
     def test_hardware_metrics_memory_per_gpu_and_for_all_gpus(self):
         """Expected: each stage gives the highest memory any one GPU had
         allocated, and the GPUs' peaks added up; the GPU count and per-GPU

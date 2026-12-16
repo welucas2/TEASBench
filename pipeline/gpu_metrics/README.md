@@ -393,6 +393,9 @@ warnings[]:        code, stage, device, text
   `power_mw`, `mem_used_bytes`, `nvlink_rx_kib`...), as in the samples file.
   `power_w` is energy over time, from the energy counter; `metrics.power_mw`
   is NVML's own power reading, and the two differ slightly.
+- The whole-job totals add up the stages that have energy, and their
+  `duration_s` is those stages' alone. After a sampler dies, that is less
+  than the job (`hardware_metrics.json` gives null job energy then).
 - In the whole-job totals, idle energy covers every stage, but loaded and
   active energy only the first loaded baseline and after; idle + loaded +
   active is therefore less than the job's energy by the energy above idle of
@@ -473,7 +476,7 @@ added up; shares and activity averaged over the GPUs).
 | `benchmark.clocks_held_down.by_power_limit_pct`, `by_thermal_limit_pct` | share of the benchmark with the clocks held down by the power or thermal limit; above zero, results reflect the limit, not the model |
 | `benchmark.input_tokens`, `output_tokens`, `total_tokens`, `requests_completed` | from MoE-CAP's `metrics.json` (prefilled tokens, generated tokens, their sum, completed requests) |
 | `benchmark.active_energy_per_token_j`, `_per_output_token_j`, `_per_request_j` | active energy divided by each. From active energy only, so they do not depend on how long the job waited; to cost a deployment, add the loaded power over the time it is up |
-| `whole_job.duration_s`, `energy_j` | the whole job, every stage |
+| `whole_job.duration_s`, `energy_j` | the whole job, every stage. If any stage has no energy (a sampler died, say), `energy_j`, `energy_kwh` and `benchmark_energy_share` are null, not a partial sum; the duration and GPU hours still cover every stage |
 | `whole_job.energy_kwh` | the same energy in kWh |
 | `whole_job.gpu_hours` | duration times GPU count |
 | `whole_job.benchmark_energy_share` | the benchmark's share of the job's energy |

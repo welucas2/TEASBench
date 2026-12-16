@@ -100,8 +100,12 @@ def check_hardware_metrics(run, job):
         problems.append("no clocks_held_down")
     if bench.get("active_energy_per_token_j") is None:
         problems.append("no energy per token")
-    if job and (em.get("whole_job") or {}).get("energy_j") != round(job["energy_j"]):
-        problems.append("whole-job energy differs from the summary's")
+    if job:
+        job_energy = (em.get("whole_job") or {}).get("energy_j")
+        if job_energy is None:
+            problems.append("no whole-job energy: a stage has none")
+        elif job_energy != round(job["energy_j"]):
+            problems.append("whole-job energy differs from the summary's")
     detail = (f"active {bench.get('active_energy_per_token_j')} J/token, "
               f"{bench.get('active_energy_per_output_token_j')} J/output token, "
               f"peak {peak} W, any kernel running {kernel}%, "
